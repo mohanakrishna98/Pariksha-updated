@@ -10,6 +10,7 @@ from utils.browser import create_browser_context, apply_playwright_stealth
 from engines.api import run_api_test
 from engines.load import run_load_test
 from engines.ui import run_playwright_test
+from services.ai_vision import analyze_ui_ux_with_ai
 
 # ---------------------------------------------------------------------------
 # App Setup
@@ -54,6 +55,13 @@ async def run_test():
         else:
             # Matches regression, ui_ux_assessment, or standard UI tests
             status, logs, screenshot = await run_playwright_test(data)
+
+            if test_type == "ui_ux_assessment" and screenshot:
+                # Perform AI-based UI/UX analysis
+                provider = data.get("ai_provider", "openai")
+                feedback = await analyze_ui_ux_with_ai(screenshot, provider=provider)
+                logs.append(f"AI UX Feedback ({provider}): {feedback}")
+
             return jsonify({"status": status, "actualResults": "\n".join(logs), "screenshotBase64": screenshot})
 
     except Exception as e:
