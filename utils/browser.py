@@ -1,10 +1,11 @@
-from playwright_stealth import stealth as playwright_stealth_func
+from playwright_stealth import stealth_async
 from config import logger
 
 async def apply_playwright_stealth(page):
     """Safely applies stealth modifications to bypass bot detection."""
     try:
-        await playwright_stealth_func(page)
+        # await playwright_stealth_func(page)
+        await stealth_async(page)
     except Exception as e:
         logger.warning("Stealth injection failed (non-fatal): %s", e)
 
