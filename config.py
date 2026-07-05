@@ -1,0 +1,33 @@
+import os
+import logging
+
+# ---------------------------------------------------------------------------
+# Global Logging Configuration
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+logger = logging.getLogger("pariksha")
+
+# ---------------------------------------------------------------------------
+# Environment Variables & Secrets
+# ---------------------------------------------------------------------------
+AI_MODELS = {
+    "openai":  os.environ.get("OPENAI_MODEL",  "gpt-4o"),
+    "claude":  os.environ.get("CLAUDE_MODEL",   "claude-3-5-sonnet-20241022"),
+    "gemini":  os.environ.get("GEMINI_MODEL",   "gemini-1.5-pro"),
+}
+
+EXECUTOR_SECRET = os.environ.get("EXECUTOR_SECRET")
+
+def check_env_keys():
+    """Warn at startup if any AI provider keys are missing."""
+    keys = {
+        "OPENAI_API_KEY":    "OpenAI",
+        "ANTHROPIC_API_KEY": "Claude (Anthropic)",
+        "GEMINI_API_KEY":    "Gemini (Google)",
+    }
+    for env_var, label in keys.items():
+        if not os.environ.get(env_var):
+            logger.warning("Missing API key for %s (%s). That provider will be unavailable.", label, env_var)
