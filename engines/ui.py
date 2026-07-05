@@ -76,7 +76,7 @@ async def run_playwright_test(test_data: dict):
                     status = "FAILED"
                     results.append(f"Step {i+1}: {action} ERROR: {str(step_err)}")
                     break # Stop executing further steps if one fails
-            
+            await page.wait_for_timeout(3000) # Final pause to ensure all actions complete
             # Take screenshot at the end of the test
             try:
                 screenshot_bytes = await page.screenshot(full_page=False)
