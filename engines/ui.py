@@ -11,6 +11,10 @@ async def run_playwright_test(test_data: dict):
     browser_choice = test_data.get("browser", "chromium")
     steps = test_data.get("steps", [])
     
+    # GUARDRAIL 1: Fail immediately if there are no steps to execute
+    if not steps:
+        return "FAILED", ["ERROR: No steps were provided in the test payload."], None
+    
     try:
         async with async_playwright() as p:
             browser, context = await create_browser_context(p, browser_choice)
@@ -33,13 +37,11 @@ async def run_playwright_test(test_data: dict):
                         
                     # --- TYPE / FILL ---
                     elif action in ("type", "fill"):
-                        # Aggressively strip out fluff words the AI might add
                         clean_name = t_desc.lower()
                         for word in [" input field", " text box", " textbox", " field", " box", " input"]:
                             clean_name = clean_name.replace(word, "")
                         clean_name = clean_name.strip()
                         
-                        # Grab just the core word (e.g., "username")
                         first_word = clean_name.split()[0] if clean_name.split() else clean_name
                         
                         loc = (
@@ -51,7 +53,7 @@ async def run_playwright_test(test_data: dict):
                         ).first
                         
                         await loc.fill(value)
-                        await page.wait_for_timeout(500) # Brief pause to let UI react
+                        await page.wait_for_timeout(500)
                         results.append(f"Step {i+1}: Typed '{value}' into {t_desc}")
                         
                     # --- CLICK ---
@@ -72,12 +74,32 @@ async def run_playwright_test(test_data: dict):
                         await page.wait_for_load_state("networkidle")
                         results.append(f"Step {i+1}: Clicked '{t_desc}'")
                         
+                    # --- ASSERT / VERIFY TEXT (NEW!) ---
+                    elif action in ("assert_text", "verify_text", "assert"):
+                        # Check if the text to find is in the 'value' or the 'target_description'
+                        text_to_find = value if value else t_desc
+                        
+                        # Strip out UI fluff words like "Page Title"
+                        clean_text = text_to_find.lower().replace("page title", "").replace("title", "").strip()
+                        
+                        # Search the page for this text and wait up to 5 seconds for it to appear
+                        loc = page.get_by_text(clean_text, exact=False).first
+                        await loc.wait_for(state="visible", timeout=5000)
+                        
+                        results.append(f"Step {i+1}: Verified text '{clean_text}' is successfully visible on the page")
+                    
+                    # GUARDRAIL 2: Catch-all for unsupported actions
+                    else:
+                        results.append(f"Step {i+1}: SKIPPED — Unsupported action '{action}'")
+                        
                 except Exception as step_err:
                     status = "FAILED"
                     results.append(f"Step {i+1}: {action} ERROR: {str(step_err)}")
-                    break # Stop executing further steps if one fails
-            await page.wait_for_timeout(3000) # Final pause to ensure all actions complete
-            # Take screenshot at the end of the test
+                    break 
+            
+            # Give the browser 1.5 seconds to fully render the final page before snapping the photo
+            await page.wait_for_timeout(1500)
+            
             try:
                 screenshot_bytes = await page.screenshot(full_page=False)
                 screenshot_b64 = base64.b64encode(screenshot_bytes).decode("utf-8")
