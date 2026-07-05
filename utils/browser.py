@@ -1,11 +1,18 @@
-from playwright_stealth import stealth_async
 from config import logger
 
 async def apply_playwright_stealth(page):
     """Safely applies stealth modifications to bypass bot detection."""
     try:
-        # await playwright_stealth_func(page)
-        await stealth_async(page)
+        # We import it INSIDE the function so it doesn't crash the server on startup
+        import playwright_stealth
+        
+        # Dynamically check which version of stealth is installed
+        if hasattr(playwright_stealth, 'stealth_async'):
+            await playwright_stealth.stealth_async(page)
+        elif hasattr(playwright_stealth, 'stealth') and callable(playwright_stealth.stealth):
+            await playwright_stealth.stealth(page)
+        else:
+            logger.warning("Stealth function not callable in this package version.")
     except Exception as e:
         logger.warning("Stealth injection failed (non-fatal): %s", e)
 
