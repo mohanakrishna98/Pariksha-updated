@@ -10,7 +10,6 @@ from utils.browser import create_browser_context, apply_playwright_stealth
 from engines.api import run_api_test
 from engines.load import run_load_test
 from engines.ui import run_playwright_test
-from services.ai_vision import analyze_ui_ux_with_ai
 
 # ---------------------------------------------------------------------------
 # App Setup
@@ -27,6 +26,85 @@ async def add_cors_headers(response):
 # Validate environment variables on startup
 check_env_keys()
 
+
+# ---------------------------------------------------------------------------
+# Payload Normalization
+# ---------------------------------------------------------------------------
+# BuildAI's executeTestProxy sends: { testCase, config, runId }
+# rather than a flat { test_type, steps, browser, ... } object.
+# This layer adapts whatever shape arrives into what the engines expect,
+# without requiring any changes on the BuildAI/TypeScript side.
+
+def _first_present(d: dict, *keys, default=None):
+    """Return the first non-empty value found among several possible key names."""
+    for k in keys:
+        if isinstance(d, dict) and d.get(k) not in (None, ""):
+            return d.get(k)
+    return default
+
+
+def _normalize_step(step: dict) -> dict:
+    """Map a step object (however BuildAI names its fields) onto the
+    action / target_description / selector / value / url keys engines/ui.py expects."""
+    if not isinstance(step, dict):
+        return {}
+
+    action_raw = _first_present(
+        step, "action", "actionType", "stepType", "type", default=""
+    )
+    action = str(action_raw).strip().lower().replace(" ", "_")
+
+    return {
+        "action": action,
+        "target_description": _first_present(
+            step, "target_description", "targetDescription", "target", "description", default=""
+        ),
+        "selector": _first_present(
+            step, "selector", "cssSelector", "css_selector", default=""
+        ),
+        "value": _first_present(
+            step, "value", "data", "inputValue", "input_value", default=""
+        ),
+        "url": _first_present(step, "url", default=""),
+        "method": _first_present(step, "method", default="GET"),
+        "expected_value": _first_present(step, "expected_value", "expectedValue", default=200),
+    }
+
+
+def normalize_payload(raw: dict) -> dict:
+    """
+    Accepts either:
+      - the flat shape: { test_type, steps, browser, virtual_users, ... }
+      - or BuildAI's shape: { testCase: {...}, config: {...}, runId }
+    and returns a flat dict the engines can consume directly.
+    """
+    raw = raw or {}
+    test_case = raw.get("testCase") if isinstance(raw.get("testCase"), dict) else {}
+    config    = raw.get("config") if isinstance(raw.get("config"), dict) else {}
+
+    # Prefer nested testCase/config values, fall back to top-level (flat) values.
+    source_for_type = test_case or raw
+    test_type = _first_present(
+        source_for_type, "test_type", "testType", "category", "type", default="regression"
+    )
+
+    steps_raw = _first_present(test_case or raw, "steps", "executionSteps", "testSteps", default=[])
+    if not isinstance(steps_raw, list):
+        steps_raw = []
+    steps = [_normalize_step(s) for s in steps_raw]
+
+    browser_choice = _first_present(config, "browser", default=raw.get("browser", "chromium"))
+    virtual_users  = _first_present(config, "virtual_users", "virtualUsers", default=raw.get("virtual_users", 5))
+
+    return {
+        "test_type": str(test_type).lower(),
+        "steps": steps,
+        "browser": browser_choice,
+        "virtual_users": virtual_users,
+        "runId": raw.get("runId"),
+    }
+
+
 # ---------------------------------------------------------------------------
 # API Routes
 # ---------------------------------------------------------------------------
@@ -40,8 +118,12 @@ async def home():
 @require_token
 async def run_test():
     try:
-        data      = await request.get_json(force=True)
-        test_type = data.get("test_type", "regression").lower()
+        raw_data = await request.get_json(force=True)
+        data     = normalize_payload(raw_data)
+
+        logger.info("Normalized payload: test_type=%s, step_count=%d", data["test_type"], len(data["steps"]))
+
+        test_type = data["test_type"]
 
         if test_type == "api":
             status, logs = await run_api_test(data)
@@ -55,13 +137,6 @@ async def run_test():
         else:
             # Matches regression, ui_ux_assessment, or standard UI tests
             status, logs, screenshot = await run_playwright_test(data)
-
-            if test_type == "ui_ux_assessment" and screenshot:
-                # Perform AI-based UI/UX analysis
-                provider = data.get("ai_provider", "openai")
-                feedback = await analyze_ui_ux_with_ai(screenshot, provider=provider)
-                logs.append(f"AI UX Feedback ({provider}): {feedback}")
-
             return jsonify({"status": status, "actualResults": "\n".join(logs), "screenshotBase64": screenshot})
 
     except Exception as e:
@@ -72,6 +147,7 @@ async def run_test():
 @app.route("/scan", methods=["POST"])
 @require_token
 async def scan():
+    data = {}
     try:
         data = await request.get_json(force=True)
         url  = data.get("url")
@@ -100,7 +176,7 @@ async def scan():
         })
 
     except Exception as e:
-        logger.exception("Scan failed for URL: %s", data.get("url", "unknown"))
+        logger.exception("Scan failed for URL: %s", data.get("url", "unknown") if isinstance(data, dict) else "unknown")
         return jsonify({"status": "ERROR", "message": str(e)}), 500
 
 # ---------------------------------------------------------------------------
