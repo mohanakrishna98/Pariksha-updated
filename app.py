@@ -57,14 +57,16 @@ def _normalize_step(step: dict) -> dict:
     return {
         "action": action,
         "target_description": _first_present(
-            step, "target_description", "targetDescription", "target", "description", default=""
+            step, "target_description", "targetDescription", "target", default=""
         ),
         "selector": _first_present(
             step, "selector", "cssSelector", "css_selector", default=""
         ),
         "value": _first_present(
-            step, "value", "data", "inputValue", "input_value", default=""
+            step, "value", "data", "inputValue", "input_value",
+            "expectedText", "expected_text", "assertValue", "assertText", default=""
         ),
+        "description": _first_present(step, "description", "notes", default=""),
         "url": _first_present(step, "url", default=""),
         "method": _first_present(step, "method", default="GET"),
         "expected_value": _first_present(step, "expected_value", "expectedValue", default=200),

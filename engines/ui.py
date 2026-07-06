@@ -1,7 +1,17 @@
+import re
 import base64
 from playwright.async_api import async_playwright, TimeoutError as PWTimeoutError
 from utils.browser import create_browser_context, apply_playwright_stealth
 from config import logger
+
+
+def _extract_quoted(text: str) -> str:
+    """Pull the first quoted substring out of a description like
+    "Verify that the page contains 'Products'" -> "Products" """
+    if not text:
+        return ""
+    match = re.search(r"'([^']+)'", text) or re.search(r'"([^"]+)"', text)
+    return match.group(1) if match else ""
 
 
 def _short_name(desc: str, strip_words=None) -> str:
@@ -54,6 +64,7 @@ async def run_playwright_test(test_data: dict):
                 t_desc = step.get("target_description", "")
                 value = step.get("value", "")
                 selector = (step.get("selector") or "").strip()
+                description = step.get("description", "")
 
                 try:
                     # --- NAVIGATE ---
@@ -108,7 +119,7 @@ async def run_playwright_test(test_data: dict):
 
                     # --- VERIFY TEXT / ASSERT ---
                     elif action in ("verify_text", "assert_text"):
-                        expected = value or t_desc
+                        expected = value or _extract_quoted(description) or t_desc
                         if selector and selector.lower() != ":root":
                             loc = page.locator(selector).first
                         else:
