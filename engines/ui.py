@@ -74,6 +74,27 @@ async def run_playwright_test(test_data: dict):
                         results.append(f"Step {i+1}: Navigated to {url}")
 
                     # --- TYPE / FILL ---
+                    # elif action in ("type", "fill"):
+                    #     clean_name = _short_name(t_desc)
+                    #     first_word = _first_word(clean_name)
+
+                    #     if selector and selector.lower() != ":root":
+                    #         loc = page.locator(selector).first
+                    #     else:
+                    #         loc = (
+                    #             page.get_by_placeholder(clean_name, exact=False)
+                    #             .or_(page.get_by_placeholder(first_word, exact=False))
+                    #             .or_(page.get_by_role("textbox", name=clean_name, exact=False))
+                    #             .or_(page.get_by_label(clean_name, exact=False))
+                    #             .or_(page.locator(
+                    #                 f"input[name*='{first_word}' i], input[id*='{first_word}' i], "
+                    #                 f"input[data-test*='{first_word}' i]"
+                    #             ))
+                    #         ).first
+
+                    #     await loc.fill(value)
+                    #     await page.wait_for_timeout(500)  # Brief pause to let UI react
+                    #     results.append(f"Step {i+1}: Typed '{value}' into {clean_name}")
                     elif action in ("type", "fill"):
                         clean_name = _short_name(t_desc)
                         first_word = _first_word(clean_name)
@@ -88,13 +109,23 @@ async def run_playwright_test(test_data: dict):
                                 .or_(page.get_by_label(clean_name, exact=False))
                                 .or_(page.locator(
                                     f"input[name*='{first_word}' i], input[id*='{first_word}' i], "
-                                    f"input[data-test*='{first_word}' i]"
+                                    f"input[data-test*='{first_word}' i], select[data-test*='{first_word}' i], "
+                                    f"select[id*='{first_word}' i]"
                                 ))
                             ).first
+                            
+                        await loc.wait_for(state="visible", timeout=10000)
 
-                        await loc.fill(value)
+                        # THE FIX: Check if the element is a dropdown before acting
+                        tag_name = await loc.evaluate("el => el.tagName.toLowerCase()")
+                        if tag_name == "select":
+                            await loc.select_option(value)
+                            results.append(f"Step {i+1}: Selected option '{value}' in dropdown '{clean_name}'")
+                        else:
+                            await loc.fill(value)
+                            results.append(f"Step {i+1}: Typed '{value}' into {clean_name}")
+                            
                         await page.wait_for_timeout(500)  # Brief pause to let UI react
-                        results.append(f"Step {i+1}: Typed '{value}' into {clean_name}")
 
                     # --- CLICK ---
                     elif action == "click":
