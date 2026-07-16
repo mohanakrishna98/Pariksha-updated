@@ -98,7 +98,7 @@ async def run_playwright_test(test_data: dict):
                     elif action in ("type", "fill"):
                         clean_name = _short_name(t_desc)
                         first_word = _first_word(clean_name)
-
+                        
                         if selector and selector.lower() != ":root":
                             loc = page.locator(selector).first
                         else:
