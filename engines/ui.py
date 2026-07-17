@@ -116,14 +116,20 @@ async def run_playwright_test(test_data: dict):
                             
                         await loc.wait_for(state="visible", timeout=10000)
 
-                        # THE FIX: Check if the element is a dropdown before acting
                         tag_name = await loc.evaluate("el => el.tagName.toLowerCase()")
+                        
                         if tag_name == "select":
-                            await loc.select_option(value)
-                            results.append(f"Step {i+1}: Selected option '{value}' in dropdown '{clean_name}'")
+                            # Strategy: Try direct selection first
+                            try:
+                                await loc.select_option(value)
+                            except:
+                                # Fallback: Click to open, then click the option text
+                                await loc.click()
+                                await page.get_by_role("option", name=value, exact=False).first.click()
+                            results.append(f"Step {i+1}: Selected '{value}' in dropdown '{clean_name}'")
                         else:
                             await loc.fill(value)
-                            results.append(f"Step {i+1}: Typed '{value}' into {clean_name}")
+                            results.append(f"Step {i+1}: Typed '{value}' into '{clean_name}'")
                             
                         await page.wait_for_timeout(500)  # Brief pause to let UI react
 
