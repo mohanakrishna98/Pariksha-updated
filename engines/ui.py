@@ -112,13 +112,17 @@ async def run_playwright_test(test_data: dict):
                         clean_desc = _short_name(t_desc)
                         first_word = _first_word(clean_desc)
 
-                        # 1. Build our human-like fuzzy locators
+                        # 1. Build our human-like fuzzy locators (STRICT TARGETING)
+                        # We force Playwright to only look at actual clickable elements
+                        # to prevent it from accidentally clicking giant wrapper divs!
                         fuzzy_loc = (
                             page.get_by_role("button", name=clean_desc, exact=False)
-                            .or_(page.get_by_text(clean_desc, exact=False))
+                            .or_(page.get_by_role("link", name=clean_desc, exact=False))
                             .or_(page.locator(
                                 f"button[id*='{first_word}' i], input[id*='{first_word}' i], "
-                                f"[data-test*='{first_word}' i], input[type='submit'][value*='{first_word}' i], "
+                                f"button[data-test*='{first_word}' i], input[data-test*='{first_word}' i], "
+                                f"a[data-test*='{first_word}' i], a[id*='{first_word}' i], "
+                                f"input[type='submit'][value*='{first_word}' i], "
                                 f"select[data-test*='{first_word}' i], select[id*='{first_word}' i]"
                             ))
                         )
