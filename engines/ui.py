@@ -1,8 +1,56 @@
 import re
 import base64
+import httpx
 from playwright.async_api import async_playwright, TimeoutError as PWTimeoutError
 from utils.browser import create_browser_context, apply_playwright_stealth
 from config import logger
+
+
+async def _set_checkbox_state(page, selector: str, description: str, checked: bool) -> dict:
+    """Set a checkbox or toggle control to the requested state."""
+    loc = page.locator(selector).first if selector else page.locator("input[type='checkbox']").first
+    await loc.wait_for(state="visible", timeout=5000)
+    tag_name = (await loc.evaluate("el => el.tagName.toLowerCase()")) or ""
+
+    if tag_name == "input":
+        current = await loc.evaluate("el => el.checked")
+        if current != checked:
+            if checked:
+                if hasattr(loc, "check"):
+                    await loc.check()
+                else:
+                    await loc.click()
+            else:
+                if hasattr(loc, "uncheck"):
+                    await loc.uncheck()
+                else:
+                    await loc.click()
+    else:
+        await loc.click()
+
+    return {"selector": selector, "description": description, "checked": checked}
+
+
+async def _click_and_handle_new_tab(page, selector: str, description: str, expected_text: str | None = None) -> dict:
+    """Click an element that opens a new tab and optionally read visible text from it."""
+    loc = page.locator(selector).first if selector else page.locator("a").first
+    await loc.wait_for(state="visible", timeout=5000)
+    await loc.click()
+
+    new_page = await page.context.wait_for_event("page", timeout=5000)
+    await new_page.wait_for_load_state("networkidle")
+
+    new_tab_text = None
+    if expected_text:
+        text = await new_page.locator("body").text_content()
+        new_tab_text = text if expected_text.lower() in (text or "").lower() else None
+
+    return {
+        "selector": selector,
+        "description": description,
+        "opened_new_tab": True,
+        "new_tab_text": new_tab_text,
+    }
 
 def _extract_quoted(text: str) -> str:
     if not text:
@@ -32,6 +80,85 @@ def _extract_timeout_detail(e: Exception) -> str:
             return line
     return text.splitlines()[0] if text else "Timeout exceeded"
 
+
+def _coerce_bool(value, default=True) -> bool:
+    if value in (None, ""):
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on", "checked"}
+
+
+def _coerce_int(value, default=None):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _step_value(step: dict, *keys, default=""):
+    for key in keys:
+        value = step.get(key)
+        if value not in (None, ""):
+            return value
+    return default
+
+
+def _locator_for(page, selector: str, description: str, role: str | None = None):
+    """Build a tolerant locator from an explicit selector and accessible text."""
+    clean_name = _short_name(description)
+    first_word = _first_word(clean_name)
+    if role:
+        fuzzy_loc = page.get_by_role(role, name=clean_name, exact=False)
+    else:
+        fuzzy_loc = page.get_by_text(clean_name, exact=False)
+
+    if first_word and first_word != clean_name:
+        fuzzy_loc = fuzzy_loc.or_(page.get_by_text(first_word, exact=False))
+    if selector and selector.lower() != ":root":
+        return page.locator(selector).or_(fuzzy_loc).first
+    return fuzzy_loc.first
+
+
+async def _assert_cart_item_removed(page, step: dict) -> str:
+    """Assert that a product is absent or that the cart count decreased."""
+    product = _step_value(step, "product", "product_name", "item", "target_description")
+    item_selector = _step_value(step, "item_selector", "cart_item_selector")
+    expected_count = _coerce_int(_step_value(step, "expected_count", "after_count", default=None))
+
+    if expected_count is not None:
+        count_selector = _step_value(step, "count_selector", default="[data-cart-count], .cart-count, #cart-count")
+        count_loc = page.locator(count_selector).first
+        await count_loc.wait_for(state="visible", timeout=7000)
+        actual_count = _coerce_int(await count_loc.text_content())
+        if actual_count != expected_count:
+            raise AssertionError(f"Expected cart count {expected_count}, got {actual_count}")
+        return f"cart count is {actual_count}"
+
+    if not product and not item_selector:
+        raise ValueError("Cart assertion needs product/item or expected_count")
+
+    if item_selector:
+        item_loc = page.locator(item_selector).first
+    else:
+        item_loc = page.get_by_text(str(product), exact=False).first
+
+    if await item_loc.count() > 0 and await item_loc.is_visible():
+        raise AssertionError(f"Cart item '{product}' is still visible")
+    return f"cart item '{product}' is removed"
+
+async def _run_api_step(step: dict, client: httpx.AsyncClient) -> tuple[int, str]:
+    method = (step.get("method") or step.get("verb") or "GET").upper()
+    url = step.get("url") or step.get("value") or ""
+    payload = step.get("data") or step.get("payload") or step.get("body") or None
+
+    if not url:
+        raise ValueError("No URL provided for API step")
+
+    response = await client.request(method, url, json=payload)
+    return response.status_code, response.text
+
+
 async def run_playwright_test(test_data: dict):
     results = []
     status = "SUCCESS"
@@ -49,168 +176,314 @@ async def run_playwright_test(test_data: dict):
             page = await context.new_page()
             await apply_playwright_stealth(page)
 
-            for i, step in enumerate(steps):
-                action = (step.get("action") or "").lower().replace(" ", "_")
-                url = step.get("url") or step.get("value") or ""
-                t_desc = step.get("target_description", "")
-                value = step.get("value", "")
-                selector = (step.get("selector") or "").strip()
-                description = step.get("description", "")
+            async with httpx.AsyncClient(timeout=10) as api_client:
+                for i, step in enumerate(steps):
+                    action = (step.get("action") or "").lower().replace(" ", "_")
+                    url = step.get("url") or step.get("value") or ""
+                    t_desc = step.get("target_description", "")
+                    value = _step_value(step, "value", "data")
+                    selector = (step.get("selector") or "").strip()
+                    description = step.get("description", "")
 
-                try:
-                    # --- NAVIGATE ---
-                    if action == "navigate":
-                        await page.goto(url, wait_until="domcontentloaded")
-                        await page.wait_for_load_state("networkidle")
-                        results.append(f"Step {i+1}: Navigated to {url}")
+                    try:
+                        if action == "navigate":
+                            await page.goto(url, wait_until="domcontentloaded")
+                            await page.wait_for_load_state("networkidle")
+                            results.append(f"Step {i+1}: Navigated to {url}")
 
-                    # --- TYPE / FILL / SELECT ---
-                    elif action in ("type", "fill"):
-                        clean_name = _short_name(t_desc)
-                        first_word = _first_word(clean_name)
-                        
-                        # 1. Build our human-like fuzzy locators
-                        fuzzy_loc = (
-                            page.get_by_placeholder(clean_name, exact=False)
-                            .or_(page.get_by_placeholder(first_word, exact=False))
-                            .or_(page.get_by_role("textbox", name=clean_name, exact=False))
-                            .or_(page.get_by_label(clean_name, exact=False))
-                            .or_(page.locator(
-                                f"input[name*='{first_word}' i], input[id*='{first_word}' i], "
-                                f"input[data-test*='{first_word}' i], select[data-test*='{first_word}' i], "
-                                f"select[id*='{first_word}' i]"
-                            ))
-                        )
+                        elif action in ("reload", "refresh"):
+                            await page.reload(wait_until="domcontentloaded")
+                            results.append(f"Step {i+1}: Reloaded the page")
 
-                        # 2. Combine the AI's selector with our human fuzzy logic
-                        if selector and selector.lower() != ":root":
-                            loc = page.locator(selector).or_(fuzzy_loc).first
-                        else:
-                            loc = fuzzy_loc.first
-                            
-                        await loc.wait_for(state="visible", timeout=10000)
+                        elif action in ("back", "go_back"):
+                            await page.go_back(wait_until="domcontentloaded")
+                            results.append(f"Step {i+1}: Navigated back")
 
-                        tag_name = await loc.evaluate("el => el.tagName.toLowerCase()")
-                        
-                        if tag_name == "select":
-                            # Human behavior: Try to select directly, if it fails, click to open it and click the text
+                        elif action in ("forward", "go_forward"):
+                            await page.go_forward(wait_until="domcontentloaded")
+                            results.append(f"Step {i+1}: Navigated forward")
+
+                        elif action == "api_request":
+                            status_code, _ = await _run_api_step(step, api_client)
+                            results.append(f"Step {i+1}: API request completed with HTTP {status_code}")
+
+                        elif action == "api_assert":
+                            expected_code = None
+                            expected_value = (
+                                step.get("expected_value")
+                                or step.get("expected_status_code")
+                                or step.get("expectedStatusCode")
+                                or step.get("data")
+                                or ""
+                            )
                             try:
-                                await loc.select_option(value, timeout=3000)
-                            except:
+                                expected_code = int(expected_value)
+                            except (TypeError, ValueError):
+                                expected_code = None
+
+                            status_code, body = await _run_api_step(step, api_client)
+                            if expected_code is not None:
+                                if status_code == expected_code:
+                                    results.append(f"Step {i+1}: API assertion passed for HTTP {status_code}")
+                                else:
+                                    status = "FAILED"
+                                    results.append(f"Step {i+1}: API assertion failed (expected {expected_code}, got {status_code})")
+                            else:
+                                expected_text = str(expected_value)
+                                if expected_text and expected_text.lower() in body.lower():
+                                    results.append(f"Step {i+1}: API assertion passed for text '{expected_text}'")
+                                else:
+                                    status = "FAILED"
+                                    results.append(f"Step {i+1}: API assertion failed for text '{expected_text}'")
+
+                        elif action in ("type", "fill"):
+                            clean_name = _short_name(t_desc)
+                            first_word = _first_word(clean_name)
+
+                            fuzzy_loc = (
+                                page.get_by_placeholder(clean_name, exact=False)
+                                .or_(page.get_by_placeholder(first_word, exact=False))
+                                .or_(page.get_by_role("textbox", name=clean_name, exact=False))
+                                .or_(page.get_by_label(clean_name, exact=False))
+                                .or_(page.locator(
+                                    f"input[name*='{first_word}' i], input[id*='{first_word}' i], "
+                                    f"input[data-test*='{first_word}' i], select[data-test*='{first_word}' i], "
+                                    f"select[id*='{first_word}' i]"
+                                ))
+                            )
+
+                            if selector and selector.lower() != ":root":
+                                loc = page.locator(selector).or_(fuzzy_loc).first
+                            else:
+                                loc = fuzzy_loc.first
+
+                            await loc.wait_for(state="visible", timeout=10000)
+                            tag_name = await loc.evaluate("el => el.tagName.toLowerCase()")
+
+                            if tag_name == "select":
+                                try:
+                                    await loc.select_option(value, timeout=3000)
+                                except Exception:
+                                    await loc.click()
+                                    await page.wait_for_timeout(500)
+                                    await page.locator(f"text='{value}'").first.click()
+                                results.append(f"Step {i+1}: Selected '{value}' in dropdown '{clean_name}'")
+                            else:
+                                await loc.fill(value)
+                                results.append(f"Step {i+1}: Typed '{value}' into '{clean_name}'")
+
+                            await page.wait_for_timeout(500)
+
+                        elif action in ("select", "select_option"):
+                            loc = _locator_for(page, selector, t_desc, role="combobox")
+                            await loc.wait_for(state="visible", timeout=10000)
+                            try:
+                                await loc.select_option(value)
+                            except Exception:
                                 await loc.click()
-                                await page.wait_for_timeout(500)
-                                await page.locator(f"text='{value}'").first.click()
-                            results.append(f"Step {i+1}: Selected '{value}' in dropdown '{clean_name}'")
+                                await page.get_by_text(str(value), exact=True).first.click()
+                            results.append(f"Step {i+1}: Selected '{value}'")
+
+                        elif action in ("hover", "mouse_over"):
+                            loc = _locator_for(page, selector, t_desc)
+                            await loc.wait_for(state="visible", timeout=10000)
+                            await loc.hover()
+                            results.append(f"Step {i+1}: Hovered over '{_short_name(t_desc)}'")
+
+                        elif action in ("press", "key_press"):
+                            loc = _locator_for(page, selector, t_desc) if selector or t_desc else page.locator("body")
+                            await loc.press(str(_step_value(step, "key", "value")))
+                            results.append(f"Step {i+1}: Pressed '{_step_value(step, 'key', 'value')}'")
+
+                        elif action in ("upload", "upload_file"):
+                            file_path = _step_value(step, "file", "file_path", "value")
+                            if not file_path:
+                                raise ValueError("Upload step needs file or file_path")
+                            loc = _locator_for(page, selector, t_desc)
+                            await loc.set_input_files(file_path)
+                            results.append(f"Step {i+1}: Uploaded file")
+
+                        elif action in ("scroll", "scroll_to"):
+                            amount = _coerce_int(_step_value(step, "amount", "value", default=600), 600)
+                            if selector or t_desc:
+                                loc = _locator_for(page, selector, t_desc)
+                                await loc.scroll_into_view_if_needed()
+                            else:
+                                await page.mouse.wheel(0, amount)
+                            results.append(f"Step {i+1}: Scrolled the page")
+
+                        elif action == "click":
+                            clean_desc = _short_name(t_desc)
+                            first_word = _first_word(clean_desc)
+
+                            fuzzy_loc = (
+                                page.get_by_role("button", name=clean_desc, exact=False)
+                                .or_(page.get_by_role("link", name=clean_desc, exact=False))
+                                .or_(page.locator(
+                                    f"button[id*='{first_word}' i], input[id*='{first_word}' i], "
+                                    f"button[data-test*='{first_word}' i], input[data-test*='{first_word}' i], "
+                                    f"a[data-test*='{first_word}' i], a[id*='{first_word}' i], "
+                                    f"input[type='submit'][value*='{first_word}' i], "
+                                    f"select[data-test*='{first_word}' i], select[id*='{first_word}' i]"
+                                ))
+                            )
+
+                            if selector and selector.lower() != ":root":
+                                loc = page.locator(selector).or_(fuzzy_loc).first
+                            else:
+                                loc = fuzzy_loc.first
+
+                            if description and "tab" in description.lower():
+                                await _click_and_handle_new_tab(page, selector or None, clean_desc, expected_text=value or None)
+                            else:
+                                await loc.click()
+                                await page.wait_for_load_state("networkidle")
+                            results.append(f"Step {i+1}: Clicked '{clean_desc}'")
+
+                        elif action in ("toggle", "checkbox"):
+                            checked = _coerce_bool(value)
+                            await _set_checkbox_state(page, selector or None, t_desc, checked=checked)
+                            results.append(f"Step {i+1}: Set checkbox/toggle '{t_desc}' to {checked}")
+
+                        elif action in ("verify_text", "assert_text", "assert"):
+                            expected = (
+                                step.get("expected_value")
+                                or step.get("value")
+                                or step.get("data")
+                                or _extract_quoted(description)
+                                or t_desc
+                            )
+
+                            fuzzy_loc = page.get_by_text(expected, exact=False)
+
+                            if selector and selector.lower() != ":root":
+                                loc = page.locator(selector).or_(fuzzy_loc).first
+                            else:
+                                loc = fuzzy_loc.first
+
+                            await loc.wait_for(state="visible", timeout=7000)
+                            results.append(f"Step {i+1}: Verified '{expected}' is visible")
+
+                        elif action in ("assert_text_absent", "verify_text_absent", "assert_not_text"):
+                            expected = _step_value(step, "expected_value", "value", "data", default=_extract_quoted(description) or t_desc)
+                            loc = page.get_by_text(str(expected), exact=False).first
+                            if await loc.count() > 0 and await loc.is_visible():
+                                raise AssertionError(f"'{expected}' is still visible")
+                            results.append(f"Step {i+1}: Verified '{expected}' is absent")
+
+                        elif action in ("assert_visible", "verify_visible"):
+                            loc = _locator_for(page, selector, t_desc)
+                            await loc.wait_for(state="visible", timeout=7000)
+                            results.append(f"Step {i+1}: Verified '{t_desc or selector}' is visible")
+
+                        elif action in ("assert_hidden", "verify_hidden"):
+                            loc = _locator_for(page, selector, t_desc)
+                            await loc.wait_for(state="hidden", timeout=7000)
+                            results.append(f"Step {i+1}: Verified '{t_desc or selector}' is hidden")
+
+                        elif action in ("assert_url", "verify_url"):
+                            expected_url = _step_value(step, "expected_url", "value", "url")
+                            if expected_url not in page.url:
+                                raise AssertionError(f"Expected URL containing '{expected_url}', got '{page.url}'")
+                            results.append(f"Step {i+1}: Verified URL contains '{expected_url}'")
+
+                        elif action in ("assert_title", "verify_title"):
+                            expected_title = str(_step_value(step, "expected_title", "value", "data", default=t_desc))
+                            actual_title = await page.title()
+                            if expected_title.lower() not in actual_title.lower():
+                                raise AssertionError(f"Expected title containing '{expected_title}', got '{actual_title}'")
+                            results.append(f"Step {i+1}: Verified page title")
+
+                        elif action in ("assert_value", "verify_value"):
+                            expected_value = str(_step_value(step, "expected_value", "value", "data"))
+                            loc = _locator_for(page, selector, t_desc, role="textbox")
+                            actual_value = await loc.input_value()
+                            if actual_value != expected_value:
+                                raise AssertionError(f"Expected value '{expected_value}', got '{actual_value}'")
+                            results.append(f"Step {i+1}: Verified field value")
+
+                        elif action in ("assert_attribute", "verify_attribute"):
+                            attribute = _step_value(step, "attribute", "attribute_name", default="href")
+                            expected_attribute = str(_step_value(step, "expected_value", "value", "data"))
+                            loc = _locator_for(page, selector, t_desc)
+                            actual_attribute = await loc.get_attribute(attribute)
+                            if actual_attribute != expected_attribute:
+                                raise AssertionError(f"Expected {attribute}='{expected_attribute}', got '{actual_attribute}'")
+                            results.append(f"Step {i+1}: Verified attribute '{attribute}'")
+
+                        elif action in ("assert_count", "verify_count"):
+                            expected_count = _coerce_int(_step_value(step, "expected_count", "expected_value", "value"))
+                            if expected_count is None:
+                                raise ValueError("Count assertion needs expected_count")
+                            loc = page.locator(selector).or_(page.get_by_text(t_desc, exact=False)).first if selector else page.get_by_text(t_desc, exact=False)
+                            actual_count = await loc.count()
+                            if actual_count != expected_count:
+                                raise AssertionError(f"Expected count {expected_count}, got {actual_count}")
+                            results.append(f"Step {i+1}: Verified count is {actual_count}")
+
+                        elif action in ("remove_from_cart", "cart_remove", "remove_cart_item"):
+                            loc = _locator_for(page, selector, t_desc, role="button")
+                            await loc.wait_for(state="visible", timeout=10000)
+                            await loc.click()
+                            await page.wait_for_timeout(500)
+                            await _assert_cart_item_removed(page, step)
+                            results.append(f"Step {i+1}: Removed cart item '{t_desc or value}'")
+
+                        elif action in ("assert_cart_item_removed", "cart_assert_removed", "verify_cart_removal"):
+                            detail = await _assert_cart_item_removed(page, step)
+                            results.append(f"Step {i+1}: Verified {detail}")
+
+                        elif action == "wait":
+                            delay = int(value) if value and str(value).isdigit() else 3000
+                            await page.wait_for_timeout(delay)
+                            results.append(f"Step {i+1}: Waited for {delay}ms")
+
+                        elif action == "screenshot":
+                            screenshot_bytes = await page.screenshot(full_page=False)
+                            screenshot_b64 = base64.b64encode(screenshot_bytes).decode("utf-8")
+                            results.append(f"Step {i+1}: Captured mid-test screenshot")
+
+                        elif action in ("signature", "draw", "sign"):
+                            if selector and selector.lower() != ":root":
+                                loc = page.locator(selector).first
+                            else:
+                                loc = page.locator("canvas").first
+
+                            await loc.wait_for(state="visible", timeout=5000)
+                            box = await loc.bounding_box()
+
+                            if box:
+                                start_x = box["x"] + (box["width"] * 0.2)
+                                start_y = box["y"] + (box["height"] * 0.5)
+
+                                await page.mouse.move(start_x, start_y)
+                                await page.mouse.down()
+                                await page.mouse.move(start_x + 30, start_y - 20, steps=5)
+                                await page.mouse.move(start_x + 50, start_y + 30, steps=5)
+                                await page.mouse.move(start_x + 80, start_y - 10, steps=5)
+                                await page.mouse.up()
+
+                                results.append(f"Step {i+1}: Drew signature on canvas")
+                            else:
+                                raise Exception("Could not find signature canvas on screen")
+
                         else:
-                            await loc.fill(value)
-                            results.append(f"Step {i+1}: Typed '{value}' into '{clean_name}'")
-                            
-                        await page.wait_for_timeout(500)
+                            status = "FAILED"
+                            results.append(f"Step {i+1}: Unknown action '{action}' — skipped")
 
-                    # --- CLICK ---
-                    elif action == "click":
-                        clean_desc = _short_name(t_desc)
-                        first_word = _first_word(clean_desc)
-
-                        # 1. Build our human-like fuzzy locators (STRICT TARGETING)
-                        # We force Playwright to only look at actual clickable elements
-                        # to prevent it from accidentally clicking giant wrapper divs!
-                        fuzzy_loc = (
-                            page.get_by_role("button", name=clean_desc, exact=False)
-                            .or_(page.get_by_role("link", name=clean_desc, exact=False))
-                            .or_(page.locator(
-                                f"button[id*='{first_word}' i], input[id*='{first_word}' i], "
-                                f"button[data-test*='{first_word}' i], input[data-test*='{first_word}' i], "
-                                f"a[data-test*='{first_word}' i], a[id*='{first_word}' i], "
-                                f"input[type='submit'][value*='{first_word}' i], "
-                                f"select[data-test*='{first_word}' i], select[id*='{first_word}' i]"
-                            ))
-                        )
-
-                        # 2. Combine the AI's selector with our human fuzzy logic
-                        if selector and selector.lower() != ":root":
-                            loc = page.locator(selector).or_(fuzzy_loc).first
-                        else:
-                            loc = fuzzy_loc.first
-
-                        await loc.click()
-                        await page.wait_for_load_state("networkidle")
-                        results.append(f"Step {i+1}: Clicked '{clean_desc}'")
-
-                    # --- VERIFY TEXT / ASSERT ---
-                    elif action in ("verify_text", "assert_text", "assert"):
-                        expected = value or _extract_quoted(description) or t_desc
-                        
-                        fuzzy_loc = page.get_by_text(expected, exact=False)
-                        
-                        if selector and selector.lower() != ":root":
-                            loc = page.locator(selector).or_(fuzzy_loc).first
-                        else:
-                            loc = fuzzy_loc.first
-
-                        await loc.wait_for(state="visible", timeout=7000)
-                        results.append(f"Step {i+1}: Verified '{expected}' is visible")
-
-                    # --- WAIT ---
-                    elif action == "wait":
-                        # Convert value to milliseconds, default to 3000ms (3 seconds) if empty
-                        delay = int(value) if value and str(value).isdigit() else 3000
-                        await page.wait_for_timeout(delay)
-                        results.append(f"Step {i+1}: Waited for {delay}ms")
-
-                    # --- SCREENSHOT ---
-                    elif action == "screenshot":
-                        # Capture a mid-test screenshot (will update the final returned image)
-                        screenshot_bytes = await page.screenshot(full_page=False)
-                        screenshot_b64 = base64.b64encode(screenshot_bytes).decode("utf-8")
-                        results.append(f"Step {i+1}: Captured mid-test screenshot")
-
-                    # --- SIGNATURE / DRAW ---
-                    elif action in ("signature", "draw", "sign"):
-                        # Find the canvas element
-                        if selector and selector.lower() != ":root":
-                            loc = page.locator(selector).first
-                        else:
-                            loc = page.locator("canvas").first
-                            
-                        await loc.wait_for(state="visible", timeout=5000)
-                        
-                        # Get the exact X/Y coordinates and size of the canvas on the screen
-                        box = await loc.bounding_box()
-                        
-                        if box:
-                            # Simulate a human drawing a zig-zag signature using the virtual mouse
-                            start_x = box["x"] + (box["width"] * 0.2)
-                            start_y = box["y"] + (box["height"] * 0.5)
-                            
-                            await page.mouse.move(start_x, start_y)
-                            await page.mouse.down()
-                            await page.mouse.move(start_x + 30, start_y - 20, steps=5)
-                            await page.mouse.move(start_x + 50, start_y + 30, steps=5)
-                            await page.mouse.move(start_x + 80, start_y - 10, steps=5)
-                            await page.mouse.up()
-                            
-                            results.append(f"Step {i+1}: Drew signature on canvas")
-                        else:
-                            raise Exception("Could not find signature canvas on screen")
-
-                    else:
+                    except PWTimeoutError as e:
                         status = "FAILED"
-                        results.append(f"Step {i+1}: Unknown action '{action}' — skipped")
+                        detail = _extract_timeout_detail(e)
+                        results.append(f"Step {i+1}: assert ERROR: TimeoutError: {detail}")
+                        break
 
-                except PWTimeoutError as e:
-                    status = "FAILED"
-                    detail = _extract_timeout_detail(e)
-                    results.append(f"Step {i+1}: assert ERROR: TimeoutError: {detail}")
-                    break 
-
-                except Exception as step_err:
-                    status = "FAILED"
-                    results.append(f"Step {i+1}: assert ERROR: {type(step_err).__name__}: {step_err}")
-                    break
+                    except Exception as step_err:
+                        status = "FAILED"
+                        results.append(f"Step {i+1}: assert ERROR: {type(step_err).__name__}: {step_err}")
+                        break
 
             await page.wait_for_timeout(1500)
-            
+
             try:
                 screenshot_bytes = await page.screenshot(full_page=False)
                 screenshot_b64 = base64.b64encode(screenshot_bytes).decode("utf-8")

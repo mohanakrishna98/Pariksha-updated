@@ -1,5 +1,6 @@
 import os
 import base64
+import time
 from quart import Quart, request, jsonify  # type: ignore
 from playwright.async_api import async_playwright
 
@@ -54,7 +55,7 @@ def _normalize_step(step: dict) -> dict:
     )
     action = str(action_raw).strip().lower().replace(" ", "_")
 
-    return {
+    normalized = {
         "action": action,
         "target_description": _first_present(
             step, "target_description", "targetDescription", "target", default=""
@@ -71,6 +72,17 @@ def _normalize_step(step: dict) -> dict:
         "method": _first_present(step, "method", default="GET"),
         "expected_value": _first_present(step, "expected_value", "expectedValue", default=200),
     }
+
+    # Preserve optional action-specific fields used by generic UI workflows.
+    for key in (
+        "product", "product_name", "item", "item_selector", "cart_item_selector", "count_selector",
+        "expected_count", "after_count", "attribute", "attribute_name",
+        "expected_url", "expected_title", "key", "file", "file_path", "amount",
+    ):
+        value = _first_present(step, key)
+        if value not in (None, ""):
+            normalized[key] = value
+    return normalized
 
 
 def normalize_payload(raw: dict) -> dict:
@@ -104,7 +116,24 @@ def normalize_payload(raw: dict) -> dict:
         "browser": browser_choice,
         "virtual_users": virtual_users,
         "runId": raw.get("runId"),
+        "testCase": test_case,
+        "config": config,
     }
+
+
+def _build_execution_response(status: str, logs: list[str], screenshot: str | None, started_at: float, extra: dict | None = None):
+    payload = {
+        "status": status,
+        "actualResults": "\n".join(logs),
+        "screenshotBase64": screenshot,
+        "log": logs,
+        "errorMessage": None if status in {"SUCCESS", "SUCCESS"} else "\n".join(logs),
+        "executionTime": round((time.perf_counter() - started_at) * 1000, 2),
+        "videoUrl": None,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -116,9 +145,16 @@ async def home():
     return "Pariksha Executor is LIVE — API, Load, UI, and UI/UX capabilities ready.", 200
 
 
+@app.route("/health", methods=["GET"])
+async def health():
+    return jsonify({"status": "ok", "service": "pariksha-executor"}), 200
+
+
 @app.route("/run-test", methods=["POST"])
+@app.route("/execute-test", methods=["POST"])
 @require_token
 async def run_test():
+    started_at = time.perf_counter()
     try:
         raw_data = await request.get_json(force=True)
         data     = normalize_payload(raw_data)
@@ -129,21 +165,20 @@ async def run_test():
 
         if test_type == "api":
             status, logs = await run_api_test(data)
-            return jsonify({"status": status, "actualResults": "\n".join(logs), "screenshotBase64": None})
+            return jsonify(_build_execution_response(status, logs, None, started_at))
 
         elif test_type == "load":
             virtual_users = int(data.get("virtual_users", 5))
             status, logs  = await run_load_test(data, virtual_users=virtual_users)
-            return jsonify({"status": status, "actualResults": "\n".join(logs), "screenshotBase64": None})
+            return jsonify(_build_execution_response(status, logs, None, started_at))
 
         else:
-            # Matches regression, ui_ux_assessment, or standard UI tests
             status, logs, screenshot = await run_playwright_test(data)
-            return jsonify({"status": status, "actualResults": "\n".join(logs), "screenshotBase64": screenshot})
+            return jsonify(_build_execution_response(status, logs, screenshot, started_at))
 
     except Exception as e:
         logger.exception("Unhandled error in /run-test")
-        return jsonify({"status": "ERROR", "actualResults": str(e)}), 500
+        return jsonify(_build_execution_response("ERROR", [str(e)], None, started_at, {"errorMessage": str(e)})), 500
 
 
 @app.route("/scan", methods=["POST"])
