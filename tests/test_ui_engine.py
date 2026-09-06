@@ -1,6 +1,12 @@
 import unittest
 
-from engines.ui import _click_and_handle_new_tab, _coerce_bool, _set_checkbox_state
+from engines.ui import (
+    _click_and_handle_new_tab,
+    _coerce_bool,
+    _frame_selectors,
+    _set_checkbox_state,
+    _step_scope,
+)
 
 
 class FakeLocator:
@@ -60,6 +66,9 @@ class FakePage:
     def get_by_text(self, text, exact=False):
         return self.locator_instance
 
+    def frame_locator(self, selector):
+        return FakeFrameScope(selector)
+
     async def wait_for_load_state(self, state):
         return None
 
@@ -68,6 +77,16 @@ class FakePage:
 
     async def evaluate(self, expression):
         return "input"
+
+
+class FakeFrameScope:
+    def __init__(self, selector, parent=None):
+        self.selector = selector
+        self.parent = parent
+        self.frame_selectors = [selector] if parent is None else parent.frame_selectors + [selector]
+
+    def frame_locator(self, selector):
+        return FakeFrameScope(selector, parent=self)
 
 
 class UiEngineTests(unittest.IsolatedAsyncioTestCase):
@@ -90,6 +109,14 @@ class UiEngineTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result["opened_new_tab"])
         self.assertEqual(result["new_tab_text"], "Details")
+
+    def test_step_scope_supports_nested_iframes(self):
+        page = FakePage()
+
+        self.assertEqual(_frame_selectors({"frame_selector": "#payment"}), ["#payment"])
+        scope = _step_scope(page, {"frame_selectors": ["#outer", "iframe.checkout"]})
+
+        self.assertEqual(scope.frame_selectors, ["#outer", "iframe.checkout"])
 
 
 if __name__ == "__main__":

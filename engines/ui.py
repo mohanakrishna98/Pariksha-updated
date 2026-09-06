@@ -6,9 +6,29 @@ from utils.browser import create_browser_context, apply_playwright_stealth
 from config import logger
 
 
-async def _set_checkbox_state(page, selector: str, description: str, checked: bool) -> dict:
+def _frame_selectors(step: dict) -> list[str]:
+    """Return iframe selectors configured for a step, including nested frames."""
+    selectors = step.get("frame_selectors")
+    if selectors in (None, ""):
+        selectors = step.get("frame_selector") or step.get("iframe_selector") or step.get("frame")
+    if isinstance(selectors, str):
+        return [selectors] if selectors.strip() else []
+    if isinstance(selectors, (list, tuple)):
+        return [str(selector).strip() for selector in selectors if str(selector).strip()]
+    return []
+
+
+def _step_scope(page, step: dict):
+    """Return the page or a frame locator for the step's target document."""
+    scope = page
+    for selector in _frame_selectors(step):
+        scope = scope.frame_locator(selector)
+    return scope
+
+
+async def _set_checkbox_state(scope, selector: str, description: str, checked: bool) -> dict:
     """Set a checkbox or toggle control to the requested state."""
-    loc = page.locator(selector).first if selector else page.locator("input[type='checkbox']").first
+    loc = scope.locator(selector).first if selector else scope.locator("input[type='checkbox']").first
     await loc.wait_for(state="visible", timeout=5000)
     tag_name = (await loc.evaluate("el => el.tagName.toLowerCase()")) or ""
 
@@ -31,9 +51,10 @@ async def _set_checkbox_state(page, selector: str, description: str, checked: bo
     return {"selector": selector, "description": description, "checked": checked}
 
 
-async def _click_and_handle_new_tab(page, selector: str, description: str, expected_text: str | None = None) -> dict:
+async def _click_and_handle_new_tab(page, selector: str, description: str, expected_text: str | None = None, scope=None) -> dict:
     """Click an element that opens a new tab and optionally read visible text from it."""
-    loc = page.locator(selector).first if selector else page.locator("a").first
+    scope = scope or page
+    loc = scope.locator(selector).first if selector else scope.locator("a").first
     await loc.wait_for(state="visible", timeout=5000)
     await loc.click()
 
@@ -104,23 +125,23 @@ def _step_value(step: dict, *keys, default=""):
     return default
 
 
-def _locator_for(page, selector: str, description: str, role: str | None = None):
+def _locator_for(scope, selector: str, description: str, role: str | None = None):
     """Build a tolerant locator from an explicit selector and accessible text."""
     clean_name = _short_name(description)
     first_word = _first_word(clean_name)
     if role:
-        fuzzy_loc = page.get_by_role(role, name=clean_name, exact=False)
+        fuzzy_loc = scope.get_by_role(role, name=clean_name, exact=False)
     else:
-        fuzzy_loc = page.get_by_text(clean_name, exact=False)
+        fuzzy_loc = scope.get_by_text(clean_name, exact=False)
 
     if first_word and first_word != clean_name:
-        fuzzy_loc = fuzzy_loc.or_(page.get_by_text(first_word, exact=False))
+        fuzzy_loc = fuzzy_loc.or_(scope.get_by_text(first_word, exact=False))
     if selector and selector.lower() != ":root":
-        return page.locator(selector).or_(fuzzy_loc).first
+        return scope.locator(selector).or_(fuzzy_loc).first
     return fuzzy_loc.first
 
 
-async def _assert_cart_item_removed(page, step: dict) -> str:
+async def _assert_cart_item_removed(scope, step: dict) -> str:
     """Assert that a product is absent or that the cart count decreased."""
     product = _step_value(step, "product", "product_name", "item", "target_description")
     item_selector = _step_value(step, "item_selector", "cart_item_selector")
@@ -128,7 +149,7 @@ async def _assert_cart_item_removed(page, step: dict) -> str:
 
     if expected_count is not None:
         count_selector = _step_value(step, "count_selector", default="[data-cart-count], .cart-count, #cart-count")
-        count_loc = page.locator(count_selector).first
+        count_loc = scope.locator(count_selector).first
         await count_loc.wait_for(state="visible", timeout=7000)
         actual_count = _coerce_int(await count_loc.text_content())
         if actual_count != expected_count:
@@ -139,9 +160,9 @@ async def _assert_cart_item_removed(page, step: dict) -> str:
         raise ValueError("Cart assertion needs product/item or expected_count")
 
     if item_selector:
-        item_loc = page.locator(item_selector).first
+        item_loc = scope.locator(item_selector).first
     else:
-        item_loc = page.get_by_text(str(product), exact=False).first
+        item_loc = scope.get_by_text(str(product), exact=False).first
 
     if await item_loc.count() > 0 and await item_loc.is_visible():
         raise AssertionError(f"Cart item '{product}' is still visible")
@@ -184,6 +205,7 @@ async def run_playwright_test(test_data: dict):
                     value = _step_value(step, "value", "data")
                     selector = (step.get("selector") or "").strip()
                     description = step.get("description", "")
+                    scope = _step_scope(page, step)
 
                     try:
                         if action == "navigate":
@@ -241,11 +263,11 @@ async def run_playwright_test(test_data: dict):
                             first_word = _first_word(clean_name)
 
                             fuzzy_loc = (
-                                page.get_by_placeholder(clean_name, exact=False)
-                                .or_(page.get_by_placeholder(first_word, exact=False))
-                                .or_(page.get_by_role("textbox", name=clean_name, exact=False))
-                                .or_(page.get_by_label(clean_name, exact=False))
-                                .or_(page.locator(
+                                scope.get_by_placeholder(clean_name, exact=False)
+                                .or_(scope.get_by_placeholder(first_word, exact=False))
+                                .or_(scope.get_by_role("textbox", name=clean_name, exact=False))
+                                .or_(scope.get_by_label(clean_name, exact=False))
+                                .or_(scope.locator(
                                     f"input[name*='{first_word}' i], input[id*='{first_word}' i], "
                                     f"input[data-test*='{first_word}' i], select[data-test*='{first_word}' i], "
                                     f"select[id*='{first_word}' i]"
@@ -253,7 +275,7 @@ async def run_playwright_test(test_data: dict):
                             )
 
                             if selector and selector.lower() != ":root":
-                                loc = page.locator(selector).or_(fuzzy_loc).first
+                                loc = scope.locator(selector).or_(fuzzy_loc).first
                             else:
                                 loc = fuzzy_loc.first
 
@@ -266,7 +288,7 @@ async def run_playwright_test(test_data: dict):
                                 except Exception:
                                     await loc.click()
                                     await page.wait_for_timeout(500)
-                                    await page.locator(f"text='{value}'").first.click()
+                                    await scope.locator(f"text='{value}'").first.click()
                                 results.append(f"Step {i+1}: Selected '{value}' in dropdown '{clean_name}'")
                             else:
                                 await loc.fill(value)
@@ -275,23 +297,23 @@ async def run_playwright_test(test_data: dict):
                             await page.wait_for_timeout(500)
 
                         elif action in ("select", "select_option"):
-                            loc = _locator_for(page, selector, t_desc, role="combobox")
+                            loc = _locator_for(scope, selector, t_desc, role="combobox")
                             await loc.wait_for(state="visible", timeout=10000)
                             try:
                                 await loc.select_option(value)
                             except Exception:
                                 await loc.click()
-                                await page.get_by_text(str(value), exact=True).first.click()
+                                await scope.get_by_text(str(value), exact=True).first.click()
                             results.append(f"Step {i+1}: Selected '{value}'")
 
                         elif action in ("hover", "mouse_over"):
-                            loc = _locator_for(page, selector, t_desc)
+                            loc = _locator_for(scope, selector, t_desc)
                             await loc.wait_for(state="visible", timeout=10000)
                             await loc.hover()
                             results.append(f"Step {i+1}: Hovered over '{_short_name(t_desc)}'")
 
                         elif action in ("press", "key_press"):
-                            loc = _locator_for(page, selector, t_desc) if selector or t_desc else page.locator("body")
+                            loc = _locator_for(scope, selector, t_desc) if selector or t_desc else scope.locator("body")
                             await loc.press(str(_step_value(step, "key", "value")))
                             results.append(f"Step {i+1}: Pressed '{_step_value(step, 'key', 'value')}'")
 
@@ -299,7 +321,7 @@ async def run_playwright_test(test_data: dict):
                             file_path = _step_value(step, "file", "file_path", "value")
                             if not file_path:
                                 raise ValueError("Upload step needs file or file_path")
-                            loc = _locator_for(page, selector, t_desc)
+                            loc = _locator_for(scope, selector, t_desc)
                             await loc.set_input_files(file_path)
                             results.append(f"Step {i+1}: Uploaded file")
 
@@ -317,9 +339,9 @@ async def run_playwright_test(test_data: dict):
                             first_word = _first_word(clean_desc)
 
                             fuzzy_loc = (
-                                page.get_by_role("button", name=clean_desc, exact=False)
-                                .or_(page.get_by_role("link", name=clean_desc, exact=False))
-                                .or_(page.locator(
+                                scope.get_by_role("button", name=clean_desc, exact=False)
+                                .or_(scope.get_by_role("link", name=clean_desc, exact=False))
+                                .or_(scope.locator(
                                     f"button[id*='{first_word}' i], input[id*='{first_word}' i], "
                                     f"button[data-test*='{first_word}' i], input[data-test*='{first_word}' i], "
                                     f"a[data-test*='{first_word}' i], a[id*='{first_word}' i], "
@@ -329,12 +351,12 @@ async def run_playwright_test(test_data: dict):
                             )
 
                             if selector and selector.lower() != ":root":
-                                loc = page.locator(selector).or_(fuzzy_loc).first
+                                loc = scope.locator(selector).or_(fuzzy_loc).first
                             else:
                                 loc = fuzzy_loc.first
 
                             if description and "tab" in description.lower():
-                                await _click_and_handle_new_tab(page, selector or None, clean_desc, expected_text=value or None)
+                                await _click_and_handle_new_tab(page, selector or None, clean_desc, expected_text=value or None, scope=scope)
                             else:
                                 await loc.click()
                                 await page.wait_for_load_state("networkidle")
@@ -342,7 +364,7 @@ async def run_playwright_test(test_data: dict):
 
                         elif action in ("toggle", "checkbox"):
                             checked = _coerce_bool(value)
-                            await _set_checkbox_state(page, selector or None, t_desc, checked=checked)
+                            await _set_checkbox_state(scope, selector or None, t_desc, checked=checked)
                             results.append(f"Step {i+1}: Set checkbox/toggle '{t_desc}' to {checked}")
 
                         elif action in ("verify_text", "assert_text", "assert"):
@@ -354,10 +376,10 @@ async def run_playwright_test(test_data: dict):
                                 or t_desc
                             )
 
-                            fuzzy_loc = page.get_by_text(expected, exact=False)
+                            fuzzy_loc = scope.get_by_text(expected, exact=False)
 
                             if selector and selector.lower() != ":root":
-                                loc = page.locator(selector).or_(fuzzy_loc).first
+                                loc = scope.locator(selector).or_(fuzzy_loc).first
                             else:
                                 loc = fuzzy_loc.first
 
@@ -366,18 +388,18 @@ async def run_playwright_test(test_data: dict):
 
                         elif action in ("assert_text_absent", "verify_text_absent", "assert_not_text"):
                             expected = _step_value(step, "expected_value", "value", "data", default=_extract_quoted(description) or t_desc)
-                            loc = page.get_by_text(str(expected), exact=False).first
+                            loc = scope.get_by_text(str(expected), exact=False).first
                             if await loc.count() > 0 and await loc.is_visible():
                                 raise AssertionError(f"'{expected}' is still visible")
                             results.append(f"Step {i+1}: Verified '{expected}' is absent")
 
                         elif action in ("assert_visible", "verify_visible"):
-                            loc = _locator_for(page, selector, t_desc)
+                            loc = _locator_for(scope, selector, t_desc)
                             await loc.wait_for(state="visible", timeout=7000)
                             results.append(f"Step {i+1}: Verified '{t_desc or selector}' is visible")
 
                         elif action in ("assert_hidden", "verify_hidden"):
-                            loc = _locator_for(page, selector, t_desc)
+                            loc = _locator_for(scope, selector, t_desc)
                             await loc.wait_for(state="hidden", timeout=7000)
                             results.append(f"Step {i+1}: Verified '{t_desc or selector}' is hidden")
 
@@ -396,7 +418,7 @@ async def run_playwright_test(test_data: dict):
 
                         elif action in ("assert_value", "verify_value"):
                             expected_value = str(_step_value(step, "expected_value", "value", "data"))
-                            loc = _locator_for(page, selector, t_desc, role="textbox")
+                            loc = _locator_for(scope, selector, t_desc, role="textbox")
                             actual_value = await loc.input_value()
                             if actual_value != expected_value:
                                 raise AssertionError(f"Expected value '{expected_value}', got '{actual_value}'")
@@ -405,7 +427,7 @@ async def run_playwright_test(test_data: dict):
                         elif action in ("assert_attribute", "verify_attribute"):
                             attribute = _step_value(step, "attribute", "attribute_name", default="href")
                             expected_attribute = str(_step_value(step, "expected_value", "value", "data"))
-                            loc = _locator_for(page, selector, t_desc)
+                            loc = _locator_for(scope, selector, t_desc)
                             actual_attribute = await loc.get_attribute(attribute)
                             if actual_attribute != expected_attribute:
                                 raise AssertionError(f"Expected {attribute}='{expected_attribute}', got '{actual_attribute}'")
@@ -415,22 +437,22 @@ async def run_playwright_test(test_data: dict):
                             expected_count = _coerce_int(_step_value(step, "expected_count", "expected_value", "value"))
                             if expected_count is None:
                                 raise ValueError("Count assertion needs expected_count")
-                            loc = page.locator(selector).or_(page.get_by_text(t_desc, exact=False)).first if selector else page.get_by_text(t_desc, exact=False)
+                            loc = scope.locator(selector).or_(scope.get_by_text(t_desc, exact=False)).first if selector else scope.get_by_text(t_desc, exact=False)
                             actual_count = await loc.count()
                             if actual_count != expected_count:
                                 raise AssertionError(f"Expected count {expected_count}, got {actual_count}")
                             results.append(f"Step {i+1}: Verified count is {actual_count}")
 
                         elif action in ("remove_from_cart", "cart_remove", "remove_cart_item"):
-                            loc = _locator_for(page, selector, t_desc, role="button")
+                            loc = _locator_for(scope, selector, t_desc, role="button")
                             await loc.wait_for(state="visible", timeout=10000)
                             await loc.click()
                             await page.wait_for_timeout(500)
-                            await _assert_cart_item_removed(page, step)
+                            await _assert_cart_item_removed(scope, step)
                             results.append(f"Step {i+1}: Removed cart item '{t_desc or value}'")
 
                         elif action in ("assert_cart_item_removed", "cart_assert_removed", "verify_cart_removal"):
-                            detail = await _assert_cart_item_removed(page, step)
+                            detail = await _assert_cart_item_removed(scope, step)
                             results.append(f"Step {i+1}: Verified {detail}")
 
                         elif action == "wait":
@@ -445,9 +467,9 @@ async def run_playwright_test(test_data: dict):
 
                         elif action in ("signature", "draw", "sign"):
                             if selector and selector.lower() != ":root":
-                                loc = page.locator(selector).first
+                                loc = scope.locator(selector).first
                             else:
-                                loc = page.locator("canvas").first
+                                loc = scope.locator("canvas").first
 
                             await loc.wait_for(state="visible", timeout=5000)
                             box = await loc.bounding_box()
