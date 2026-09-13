@@ -152,6 +152,13 @@ async def _get_dna_map(page):
     """)
 
 
+def _limit_dna_map(dna_map, max_chars: int = 700_000):
+    """Keep the scan response below downstream request-size limits."""
+    if isinstance(dna_map, str) and len(dna_map) > max_chars:
+        return dna_map[:max_chars] + "\n... DNA map truncated ..."
+    return dna_map
+
+
 # ---------------------------------------------------------------------------
 # API Routes
 # ---------------------------------------------------------------------------
@@ -206,6 +213,7 @@ async def scan():
         url  = data.get("url")
         if not url:
             return jsonify({"status": "ERROR", "message": "'url' field is required"}), 400
+        include_screenshot = bool(data.get("include_screenshot", False))
 
         async with async_playwright() as p:
             browser, context = await create_browser_context(p, "chromium")
@@ -215,9 +223,14 @@ async def scan():
             await page.goto(url, wait_until="domcontentloaded")
             await page.wait_for_load_state("networkidle")
 
-            screenshot_bytes = await page.screenshot(full_page=False)
-            debug_b64        = base64.b64encode(screenshot_bytes).decode("utf-8")
-            dna_map          = await _get_dna_map(page)
+            dna_map = _limit_dna_map(await _get_dna_map(page))
+
+            debug_b64 = None
+            if include_screenshot:
+                screenshot_bytes = await page.screenshot(
+                    full_page=False, type="jpeg", quality=50
+                )
+                debug_b64 = base64.b64encode(screenshot_bytes).decode("ascii")
 
             await browser.close()
 
@@ -225,7 +238,7 @@ async def scan():
             "status":           "SUCCESS",
             "url":              url,
             "dna_map":          dna_map,
-            "debug_screenshot": debug_b64,
+            **({"debug_screenshot": debug_b64} if include_screenshot else {}),
         })
 
     except Exception as e:
