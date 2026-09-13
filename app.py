@@ -136,6 +136,22 @@ def _build_execution_response(status: str, logs: list[str], screenshot: str | No
     return payload
 
 
+async def _get_dna_map(page):
+    """Return an accessibility snapshot, with a DOM fallback for older Playwright builds."""
+    aria_snapshot = getattr(page, "aria_snapshot", None)
+    if callable(aria_snapshot):
+        return await aria_snapshot()
+
+    return await page.evaluate("""
+        () => Array.from(document.querySelectorAll('body *')).map((element) => ({
+            tag: element.tagName.toLowerCase(),
+            role: element.getAttribute('role') || '',
+            name: element.getAttribute('aria-label') || element.innerText?.trim().slice(0, 120) || '',
+            selector: element.id ? `#${element.id}` : ''
+        })).filter((element) => element.name || element.role || element.selector)
+    """)
+
+
 # ---------------------------------------------------------------------------
 # API Routes
 # ---------------------------------------------------------------------------
@@ -201,7 +217,7 @@ async def scan():
 
             screenshot_bytes = await page.screenshot(full_page=False)
             debug_b64        = base64.b64encode(screenshot_bytes).decode("utf-8")
-            dna_map          = await page.aria_snapshot()
+            dna_map          = await _get_dna_map(page)
 
             await browser.close()
 
