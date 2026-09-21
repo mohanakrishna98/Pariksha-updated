@@ -3,7 +3,7 @@ import base64
 import httpx
 from playwright.async_api import async_playwright, TimeoutError as PWTimeoutError
 from utils.browser import create_browser_context, apply_playwright_stealth
-from config import logger
+from config import BUILD_AI_API_TOKEN, BUILD_AI_API_URL, BUILD_AI_TEST_RUN_URL, logger
 
 
 def _frame_selectors(step: dict) -> list[str]:
@@ -180,6 +180,83 @@ async def _run_api_step(step: dict, client: httpx.AsyncClient) -> tuple[int, str
     return response.status_code, response.text
 
 
+def _test_run_url(run_id: str, test_data: dict) -> str:
+    endpoint = test_data.get("buildaiTestRunUrl") or BUILD_AI_TEST_RUN_URL
+    if endpoint:
+        return str(endpoint).format(run_id=run_id).rstrip("/")
+
+    base_url = test_data.get("buildaiApiUrl") or BUILD_AI_API_URL
+    if not base_url:
+        raise RuntimeError("BUILD_AI_API_URL is required for OTP human-in-the-loop runs")
+    base_url = str(base_url).rstrip("/")
+    if "{run_id}" in base_url:
+        return base_url.format(run_id=run_id)
+    return f"{base_url}/api/test-runs/{run_id}"
+
+
+def _buildai_headers(test_data: dict) -> dict[str, str]:
+    token = test_data.get("buildaiApiToken") or BUILD_AI_API_TOKEN
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _test_run_payload(response: httpx.Response) -> dict:
+    payload = response.json()
+    if isinstance(payload, dict):
+        nested = payload.get("testRun") or payload.get("data")
+        return nested if isinstance(nested, dict) else payload
+    return {}
+
+
+async def _set_waiting_for_otp(client: httpx.AsyncClient, run_id: str, test_data: dict) -> None:
+    response = await client.patch(
+        _test_run_url(run_id, test_data),
+        headers=_buildai_headers(test_data),
+        json={
+            "status": "waiting_for_input",
+            "pendingInput": {"message": "Enter OTP from email"},
+        },
+    )
+    response.raise_for_status()
+
+
+async def _wait_for_otp(client: httpx.AsyncClient, run_id: str, test_data: dict, page) -> str:
+    await _set_waiting_for_otp(client, run_id, test_data)
+    url = _test_run_url(run_id, test_data)
+    headers = _buildai_headers(test_data)
+
+    while True:
+        await page.wait_for_timeout(2000)
+        response = await client.get(url, headers=headers)
+        response.raise_for_status()
+        record = _test_run_payload(response)
+        if record.get("status") == "running" and str(record.get("otpInput") or "").strip():
+            return str(record["otpInput"]).strip()
+
+
+async def _is_otp_field(loc, step: dict, description: str) -> bool:
+    text = " ".join(
+        str(step.get(key) or "") for key in ("action", "target_description", "description", "selector")
+    )
+    if re.search(r"\b(?:otp|one[- ]time[- ]pass(?:word|code)|verification code|security code)\b", text, re.I):
+        return True
+
+    try:
+        attributes = await loc.evaluate(
+            """el => ({
+                autocomplete: el.getAttribute('autocomplete') || '',
+                name: el.getAttribute('name') || '',
+                id: el.id || '',
+                inputmode: el.getAttribute('inputmode') || '',
+                ariaLabel: el.getAttribute('aria-label') || '',
+                placeholder: el.getAttribute('placeholder') || ''
+            })"""
+        )
+    except Exception:
+        return False
+    attribute_text = " ".join(str(value) for value in attributes.values())
+    return bool(re.search(r"\b(?:otp|one[- ]time[- ]code|verification|security)\b", attribute_text, re.I))
+
+
 async def run_playwright_test(test_data: dict):
     results = []
     status = "SUCCESS"
@@ -291,8 +368,14 @@ async def run_playwright_test(test_data: dict):
                                     await scope.locator(f"text='{value}'").first.click()
                                 results.append(f"Step {i+1}: Selected '{value}' in dropdown '{clean_name}'")
                             else:
-                                await loc.fill(value)
-                                results.append(f"Step {i+1}: Typed '{value}' into '{clean_name}'")
+                                if await _is_otp_field(loc, step, clean_name):
+                                    run_id = test_data.get("runId")
+                                    if not run_id:
+                                        raise RuntimeError("OTP field detected but no runId was provided")
+                                    value = await _wait_for_otp(api_client, str(run_id), test_data, page)
+                                    results.append(f"Step {i+1}: Received OTP input")
+                                await loc.fill(str(value))
+                                results.append(f"Step {i+1}: Typed input into '{clean_name}'")
 
                             await page.wait_for_timeout(500)
 

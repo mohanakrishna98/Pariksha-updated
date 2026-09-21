@@ -21,6 +21,10 @@ AI_MODELS = {
 
 EXECUTOR_SECRET = os.environ.get("EXECUTOR_SECRET")
 
+BUILD_AI_API_URL = os.environ.get("BUILD_AI_API_URL", "").rstrip("/")
+BUILD_AI_API_TOKEN = os.environ.get("BUILD_AI_API_TOKEN", "")
+BUILD_AI_TEST_RUN_URL = os.environ.get("BUILD_AI_TEST_RUN_URL", "")
+
 def check_env_keys():
     """Warn at startup if any AI provider keys are missing."""
     keys = {

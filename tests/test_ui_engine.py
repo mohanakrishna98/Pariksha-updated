@@ -4,8 +4,10 @@ from engines.ui import (
     _click_and_handle_new_tab,
     _coerce_bool,
     _frame_selectors,
+    _is_otp_field,
     _set_checkbox_state,
     _step_scope,
+    _wait_for_otp,
 )
 
 
@@ -34,6 +36,15 @@ class FakeLocator:
     async def evaluate(self, expression):
         if "checked" in expression:
             return self.checked
+        if "autocomplete" in expression:
+            return {
+                "autocomplete": "one-time-code",
+                "name": "verification_code",
+                "id": "otp",
+                "inputmode": "numeric",
+                "ariaLabel": "",
+                "placeholder": "",
+            }
         return self.tag_name
 
     async def text_content(self):
@@ -89,10 +100,64 @@ class FakeFrameScope:
         return FakeFrameScope(selector, parent=self)
 
 
+class FakeApiResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def json(self):
+        return self.payload
+
+    def raise_for_status(self):
+        return None
+
+
+class FakeBuildAiClient:
+    def __init__(self):
+        self.patch_payload = None
+        self.get_count = 0
+
+    async def patch(self, url, headers=None, json=None):
+        self.patch_payload = json
+        return FakeApiResponse({})
+
+    async def get(self, url, headers=None):
+        self.get_count += 1
+        if self.get_count == 1:
+            return FakeApiResponse({"status": "waiting_for_input"})
+        return FakeApiResponse({"status": "running", "otpInput": " 482901 "})
+
+
+class FakeOtpPage:
+    def __init__(self):
+        self.waits = []
+
+    async def wait_for_timeout(self, timeout):
+        self.waits.append(timeout)
+
+
 class UiEngineTests(unittest.IsolatedAsyncioTestCase):
     def test_coerce_bool_handles_string_values(self):
         self.assertFalse(_coerce_bool("false"))
         self.assertTrue(_coerce_bool("checked"))
+
+    async def test_otp_flow_updates_run_and_returns_submitted_code(self):
+        client = FakeBuildAiClient()
+        page = FakeOtpPage()
+
+        otp = await _wait_for_otp(
+            client,
+            "run-123",
+            {"buildaiApiUrl": "https://buildai.example.com"},
+            page,
+        )
+
+        self.assertEqual(otp, "482901")
+        self.assertEqual(client.patch_payload["status"], "waiting_for_input")
+        self.assertEqual(client.patch_payload["pendingInput"]["message"], "Enter OTP from email")
+        self.assertEqual(page.waits, [2000, 2000])
+
+    async def test_otp_field_is_detected_from_input_attributes(self):
+        self.assertTrue(await _is_otp_field(FakeLocator(), {}, "code input"))
 
     async def test_set_checkbox_state_checks_the_control(self):
         page = FakePage()
