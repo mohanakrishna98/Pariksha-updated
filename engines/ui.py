@@ -1,5 +1,7 @@
 import re
 import base64
+import os
+import tempfile
 import httpx
 from playwright.async_api import async_playwright, TimeoutError as PWTimeoutError
 from utils.browser import create_browser_context, apply_playwright_stealth
@@ -270,7 +272,12 @@ async def run_playwright_test(test_data: dict):
 
     try:
         async with async_playwright() as p:
-            browser, context = await create_browser_context(p, browser_choice)
+            browser, context = await create_browser_context(p, browser_choice, test_data.get("device"))
+            trace_upload_url = test_data.get("traceUploadUrl")
+            trace_public_url = test_data.get("tracePublicUrl")
+            tracing_enabled = bool(trace_upload_url and trace_public_url)
+            if tracing_enabled:
+                await context.tracing.start(screenshots=True, snapshots=True, sources=True)
             page = await context.new_page()
             await apply_playwright_stealth(page)
 
@@ -594,6 +601,33 @@ async def run_playwright_test(test_data: dict):
                 screenshot_b64 = base64.b64encode(screenshot_bytes).decode("utf-8")
             except Exception as ss_err:
                 logger.warning(f"Failed to capture screenshot: {ss_err}")
+
+            if tracing_enabled:
+                trace_path = None
+                try:
+                    if status == "SUCCESS":
+                        await context.tracing.stop()
+                    else:
+                        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as trace_file:
+                            trace_path = trace_file.name
+                        await context.tracing.stop(path=trace_path)
+                        with open(trace_path, "rb") as trace_file:
+                            trace_bytes = trace_file.read()
+                        async with httpx.AsyncClient(timeout=30) as upload_client:
+                            upload_response = await upload_client.put(
+                                trace_upload_url,
+                                content=trace_bytes,
+                                headers={"Content-Type": "application/zip"},
+                            )
+                            upload_response.raise_for_status()
+                        test_data["traceUrl"] = trace_public_url
+                        results.append("Playwright trace uploaded")
+                except Exception as trace_error:
+                    logger.warning("Playwright trace capture/upload failed (%s)", type(trace_error).__name__)
+                    results.append("Playwright trace capture/upload failed")
+                finally:
+                    if trace_path and os.path.exists(trace_path):
+                        os.unlink(trace_path)
 
             await browser.close()
 

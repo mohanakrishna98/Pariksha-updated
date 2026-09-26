@@ -1,16 +1,18 @@
 import os
 import base64
+import hmac
 import time
 from quart import Quart, request, jsonify  # type: ignore
 from playwright.async_api import async_playwright
 
 # --- Modules ---
-from config import check_env_keys, logger
+from config import EXTERNAL_API_KEY, check_env_keys, logger
 from utils.auth import require_token
 from utils.browser import create_browser_context, apply_playwright_stealth
 from engines.api import run_api_test
 from engines.load import run_load_test
 from engines.ui import run_playwright_test
+from services.jira import create_failure_issue
 
 # ---------------------------------------------------------------------------
 # App Setup
@@ -21,7 +23,7 @@ app = Quart(__name__)
 async def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "GET,POST,OPTIONS"
-    response.headers["Access-Control-Allow-Headers"] = "Authorization,Content-Type"
+    response.headers["Access-Control-Allow-Headers"] = "Authorization,Content-Type,X-API-KEY"
     return response
 
 # Validate environment variables on startup
@@ -107,14 +109,29 @@ def normalize_payload(raw: dict) -> dict:
         steps_raw = []
     steps = [_normalize_step(s) for s in steps_raw]
 
-    browser_choice = _first_present(config, "browser", default=raw.get("browser", "chromium"))
+    device_name = _first_present(config, "device", "deviceName", "device_name", default=raw.get("device"))
+    browser_choice = _first_present(config, "browser", default=raw.get("browser"))
+    if browser_choice is None:
+        browser_choice = None if device_name else "chromium"
     virtual_users  = _first_present(config, "virtual_users", "virtualUsers", default=raw.get("virtual_users", 5))
+    concurrency = _first_present(config, "concurrency", default=raw.get("concurrency", 5))
+    jira = _first_present(config, "jira", "jiraConfig", default=raw.get("jira"))
+    trace_upload_url = _first_present(config, "traceUploadUrl", "trace_upload_url", default=raw.get("traceUploadUrl"))
+    trace_public_url = _first_present(
+        config, "tracePublicUrl", "traceUrl", "trace_url", default=raw.get("tracePublicUrl", raw.get("traceUrl"))
+    )
 
     return {
         "test_type": str(test_type).lower(),
         "steps": steps,
         "browser": browser_choice,
+        "device": device_name,
         "virtual_users": virtual_users,
+        "concurrency": concurrency,
+        "jira": jira if isinstance(jira, dict) else None,
+        "traceUploadUrl": trace_upload_url,
+        "tracePublicUrl": trace_public_url,
+        "versionId": _first_present(raw, "versionId", "version_id"),
         "runId": raw.get("runId"),
         "testCase": test_case,
         "config": config,
@@ -173,6 +190,42 @@ async def health():
     return jsonify({"status": "ok", "service": "pariksha-executor"}), 200
 
 
+async def _execute_test_payload(data: dict, started_at: float, extra: dict | None = None):
+    test_type = data["test_type"]
+    screenshot = None
+
+    if test_type == "api":
+        status, logs = await run_api_test(data)
+    elif test_type == "load":
+        virtual_users = int(data.get("virtual_users", 5))
+        concurrency = int(data.get("concurrency", virtual_users))
+        status, logs = await run_load_test(data, virtual_users=virtual_users, concurrency=concurrency)
+    else:
+        status, logs, screenshot = await run_playwright_test(data)
+
+    response_extra = dict(extra or {})
+    if data.get("traceUrl"):
+        response_extra["traceUrl"] = data["traceUrl"]
+
+    jira_integration = data.get("jira")
+    if status in {"FAILED", "ERROR"} and isinstance(jira_integration, dict):
+        try:
+            issue = await create_failure_issue(
+                jira_integration,
+                version_id=data.get("versionId"),
+                steps=data.get("steps", []),
+                logs=logs,
+                screenshot_base64=screenshot,
+            )
+            response_extra["jiraIssueUrl"] = issue["url"]
+            logs.append(f"Jira issue created: {issue['key']}")
+        except Exception as jira_error:
+            logger.warning("Jira sync failed (%s)", type(jira_error).__name__)
+            logs.append("Jira sync failed; check the integration configuration.")
+
+    return jsonify(_build_execution_response(status, logs, screenshot, started_at, response_extra))
+
+
 @app.route("/run-test", methods=["POST"])
 @app.route("/execute-test", methods=["POST"])
 @require_token
@@ -184,24 +237,39 @@ async def run_test():
 
         logger.info("Normalized payload: test_type=%s, step_count=%d", data["test_type"], len(data["steps"]))
 
-        test_type = data["test_type"]
-
-        if test_type == "api":
-            status, logs = await run_api_test(data)
-            return jsonify(_build_execution_response(status, logs, None, started_at))
-
-        elif test_type == "load":
-            virtual_users = int(data.get("virtual_users", 5))
-            status, logs  = await run_load_test(data, virtual_users=virtual_users)
-            return jsonify(_build_execution_response(status, logs, None, started_at))
-
-        else:
-            status, logs, screenshot = await run_playwright_test(data)
-            return jsonify(_build_execution_response(status, logs, screenshot, started_at))
+        return await _execute_test_payload(data, started_at)
 
     except Exception as e:
         logger.exception("Unhandled error in /run-test")
         return jsonify(_build_execution_response("ERROR", [str(e)], None, started_at, {"errorMessage": str(e)})), 500
+
+
+@app.route("/api/external/run", methods=["POST"])
+async def external_run():
+    started_at = time.perf_counter()
+    if not EXTERNAL_API_KEY:
+        return jsonify({"error": "External API key is not configured"}), 503
+
+    supplied_key = request.headers.get("X-API-KEY", "")
+    if not hmac.compare_digest(supplied_key, EXTERNAL_API_KEY):
+        return jsonify({"error": "Unauthorized"}), 401
+
+    raw_data = await request.get_json(silent=True)
+    if not isinstance(raw_data, dict):
+        return jsonify({"error": "A JSON request body is required"}), 400
+
+    version_id = _first_present(raw_data, "versionId", "version_id")
+    if not version_id:
+        return jsonify({"error": "'versionId' is required"}), 400
+    if not any(key in raw_data for key in ("testCase", "steps", "executionSteps", "testSteps")):
+        return jsonify({"error": "A testCase or steps definition is required with versionId"}), 400
+
+    try:
+        data = normalize_payload(raw_data)
+        return await _execute_test_payload(data, started_at, {"versionId": version_id})
+    except Exception as e:
+        logger.exception("Unhandled error in /api/external/run for version %s", version_id)
+        return jsonify(_build_execution_response("ERROR", [str(e)], None, started_at, {"versionId": version_id, "errorMessage": str(e)})), 500
 
 
 @app.route("/scan", methods=["POST"])

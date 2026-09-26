@@ -20,6 +20,7 @@ AI_MODELS = {
 }
 
 EXECUTOR_SECRET = os.environ.get("EXECUTOR_SECRET")
+EXTERNAL_API_KEY = os.environ.get("EXTERNAL_API_KEY") or EXECUTOR_SECRET
 
 BUILD_AI_API_URL = os.environ.get("BUILD_AI_API_URL", "").rstrip("/")
 BUILD_AI_API_TOKEN = os.environ.get("BUILD_AI_API_TOKEN", "")
