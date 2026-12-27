@@ -441,7 +441,8 @@ async def run_playwright_test(test_data: dict):
                             file_path = _step_value(step, "file", "file_path", "value")
                             if not file_path:
                                 raise ValueError("Upload step needs file or file_path")
-                            loc = _locator_for(scope, selector, t_desc)
+                            # File inputs are often hidden behind a styled button.
+                            loc = await _locator_for(scope, selector, t_desc, state="attached")
                             await loc.set_input_files(resolve_upload(file_path, test_data.get("uploadRoot")))
                             results.append(f"Step {i+1}: Uploaded file")
 
