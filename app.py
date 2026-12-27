@@ -6,7 +6,9 @@ from quart import Quart, request, jsonify  # type: ignore
 from playwright.async_api import async_playwright
 
 # --- Modules ---
-from config import DATABASE_URL, EXTERNAL_API_KEY, IDENTITY_JWT_SECRET, TEST_UPLOAD_DIR, check_env_keys, logger
+from config import (
+    BUILDAI_APP_ID, BUILDAI_BASE_URL, DATABASE_URL, EXTERNAL_API_KEY, TEST_UPLOAD_DIR, check_env_keys, logger,
+)
 from tenancy import db as tenancy_db
 from tenancy.access import authorize_execution
 from tenancy.errors import ApiError
@@ -34,7 +36,7 @@ async def add_cors_headers(response):
 # Validate environment variables on startup
 check_env_keys()
 
-tenancy_db.configure(DATABASE_URL, IDENTITY_JWT_SECRET)
+tenancy_db.configure(DATABASE_URL, BUILDAI_APP_ID, BUILDAI_BASE_URL)
 app.register_blueprint(tenancy_api)
 app.before_serving(tenancy_db.create_tables)
 app.after_serving(tenancy_db.dispose)

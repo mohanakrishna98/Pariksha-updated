@@ -1,25 +1,37 @@
 import os
 import tempfile
-import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-import jwt
+import httpx
 
 import app as executor
-from tenancy import db
+from tenancy import db, identity
 from tenancy.models import Base
 from utils.guards import require_web_url, resolve_upload
 
-SECRET = "test-secret-that-is-at-least-32-chars"
+APP = "app123"
 
 
-def token(user, secret=SECRET, **overrides):
-    claims = {"sub": user, "email": f"{user}@example.com", "email_verified": True, "exp": time.time() + 60}
-    claims.update(overrides)
-    return jwt.encode({k: v for k, v in claims.items() if v is not None}, secret, algorithm="HS256")
+def buildai(request):
+    """Stands in for BuildAI's User/me: the token is simply the user's name."""
+    assert str(request.url) == f"https://www.buildai.space/api/live_api/apps/{APP}/entities/User/me"
+    user = request.headers["Authorization"].removeprefix("Bearer ")
+    if user == "expired":
+        return httpx.Response(403, json={"error": "Access denied"})
+    if user == "outage":
+        return httpx.Response(500)
+    if user == "nobody":
+        return httpx.Response(200, json={"email": "x@example.com"})
+    # BuildAI's own admin flag and organization must never matter here.
+    return httpx.Response(200, json={
+        "id": user, "email": f"{user}@example.com", "firstName": user, "role": "admin", "organizationName": "alice org"})
+
+
+def fake_client(real=httpx.AsyncClient, **options):
+    return real(transport=httpx.MockTransport(buildai), **options)
 
 
 class TenancyTests(unittest.IsolatedAsyncioTestCase):
@@ -28,7 +40,11 @@ class TenancyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        db.configure(os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{folder.name}/test.db", SECRET)
+        db.configure(os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{folder.name}/test.db", APP)
+        identity._cache.clear()
+        fake = patch("tenancy.identity.httpx.AsyncClient", fake_client)
+        fake.start()
+        self.addCleanup(fake.stop)
         async with db._engine.begin() as connection:
             await connection.run_sync(Base.metadata.drop_all)
         await db.create_tables()
@@ -39,7 +55,7 @@ class TenancyTests(unittest.IsolatedAsyncioTestCase):
         db.configure("", "")
 
     async def call(self, user, method, path, body=None, expect=200, headers=None):
-        headers = headers or {"Authorization": f"Bearer {token(user)}"}
+        headers = headers or {"Authorization": f"Bearer {user}"}
         if not path.startswith("/run") and path != "/scan":
             path = f"/api/v1{path}"
         response = await self.client.open(path, method=method, json=body, headers=headers)
@@ -62,10 +78,9 @@ class TenancyTests(unittest.IsolatedAsyncioTestCase):
 
     async def join(self, admin, org, user, role="QA Analyst", workspaces=None):
         workspaces = [org["ws"]] if workspaces is None else workspaces
-        await self.call(admin, "POST", f"/organizations/{org['org']}/invitations", {
+        invitation = await self.call(admin, "POST", f"/organizations/{org['org']}/invitations", {
             "email": f"{user}@example.com", "roleId": org["roles"][role], "workspaceIds": workspaces}, 201)
-        invitation = (await self.call(user, "GET", "/me/invitations"))[0]
-        await self.call(user, "POST", f"/me/invitations/{invitation['id']}/accept")
+        await self.call(user, "POST", "/invitations/accept", {"code": invitation["code"]})
 
     async def assert_workspace_hidden(self, user, w):
         for method, path in (
@@ -176,32 +191,46 @@ class TenancyTests(unittest.IsolatedAsyncioTestCase):
         await self.join("alice", org, "dave", "Admin")
         await self.call("alice", "PATCH", me, {"roleId": org["roles"]["QA Lead"]})
 
-    async def test_invitations_only_work_for_the_invited_person(self):
+    async def test_invitation_codes(self):
         org = await self.organization("alice")
         path = f"/organizations/{org['org']}/invitations"
         body = {"email": "Erin@Example.com", "roleId": org["roles"]["QA Lead"], "workspaceIds": [org["ws"]]}
         first = await self.call("alice", "POST", path, body, 201)
-        invitation = await self.call("alice", "POST", path, body, 201)
-        self.assertEqual([i["id"] for i in await self.call("alice", "GET", path)], [invitation["id"]])
-        accept = f"/me/invitations/{invitation['id']}/accept"
-        await self.call("mallory", "POST", accept, expect=404)
-        await self.call("erin", "POST", f"/me/invitations/{first['id']}/accept", expect=404)
-        await self.call("alice", "DELETE", f"{path}/{invitation['id']}", expect=204)
-        await self.call("erin", "POST", accept, expect=404)
+        second = await self.call("alice", "POST", path, body, 201)
+        listed = await self.call("alice", "GET", path)
+        self.assertEqual([i["id"] for i in listed], [second["id"]])
+        self.assertNotIn("code", listed[0])
+
+        async def accept(invitation, expect, user="erin"):
+            await self.call(user, "POST", "/invitations/accept", {"code": invitation["code"]}, expect)
+
+        await accept(first, 404)  # replaced
+        await accept({"code": second["id"]}, 404)
+        await self.call("alice", "DELETE", f"{path}/{second['id']}", expect=204)
+        await accept(second, 404)  # revoked
         with patch("tenancy.routes.INVITATION_LIFETIME", timedelta(days=-1)):
-            expired = await self.call("alice", "POST", path, body, 201)
-        await self.call("erin", "POST", f"/me/invitations/{expired['id']}/accept", expect=404)
-        await self.join("alice", org, "erin")
+            await accept(await self.call("alice", "POST", path, body, 201), 404)
+        third = await self.call("alice", "POST", path, body, 201)
+        await accept(third, 200)
+        await accept(third, 404, "mallory")  # works once
+        await self.call("erin", "GET", f"/projects/{org['project']}")
         await self.call("alice", "POST", path, body, 409)
 
-    async def test_bad_tokens_are_rejected(self):
-        for expected, bad in (
-            (401, token("alice", secret="x" * 40)), (401, token("alice", exp=time.time() - 1)),
-            (401, token("alice", exp=None)), (401, jwt.encode({"sub": "alice"}, None, algorithm="none")),
-            (403, token("alice", email_verified=None)),
-        ):
-            await self.call("alice", "GET", "/me", expect=expected, headers={"Authorization": f"Bearer {bad}"})
-        await self.call("alice", "GET", "/me", expect=401, headers={"X-API-Key": "whatever"})
+    async def test_logins_are_checked_with_buildai(self):
+        for token, expected in (("expired", 401), ("nobody", 401), ("outage", 503), ("two words", 401)):
+            await self.call("", "GET", "/me", expect=expected, headers={"Authorization": f"Bearer {token}"})
+        await self.call("", "GET", "/me", expect=401, headers={"X-API-Key": "whatever"})
+        await self.call("alice", "GET", "/me")
+        with patch("tenancy.identity.httpx.AsyncClient", side_effect=AssertionError("should be cached")):
+            await self.call("alice", "GET", "/me")
+
+    async def test_browser_can_run_tests_without_the_shared_secret(self):
+        org = await self.organization("alice")
+        body = {"projectId": org["project"], "testCase": {"testType": "api", "steps": []}}
+        with patch("utils.auth.EXECUTOR_SECRET", "s"):
+            await self.call("alice", "POST", "/run-test", body)
+            # The old proxy (no user token), and the secret alone, get nothing.
+            await self.call("", "POST", "/run-test", body, 401, headers={"X-API-Key": "s"})
 
     async def test_deleting_a_workspace_deletes_its_contents(self):
         org = await self.organization("alice")
@@ -251,7 +280,7 @@ class SingleTenantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await client.get("/api/v1/me")).status_code, 503)
 
     def test_half_configuration_is_refused(self):
-        for settings in (("sqlite://", ""), ("", SECRET), ("sqlite://", "short")):
+        for settings in (("sqlite://", ""), ("", APP), ("sqlite://", "a/b"), ("sqlite://", APP, "http://x")):
             with self.assertRaises(RuntimeError):
                 db.configure(*settings)
         self.assertFalse(db.enabled())

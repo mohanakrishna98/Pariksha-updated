@@ -18,7 +18,7 @@ class Base(DeclarativeBase):
 
 
 class User(Base):
-    """A person known to the identity provider (BuildAI). `id` is the token's `sub`."""
+    """A person known to the identity provider (BuildAI). Only `id` is trusted; the rest is for display."""
     __tablename__ = "users"
     id: Mapped[str] = mapped_column(String(255), primary_key=True)
     email: Mapped[str] = mapped_column(String(320), index=True)
@@ -95,7 +95,7 @@ class Release(Base):
 
 
 class Invitation(Base):
-    """A pending invitation. The row is deleted once accepted, declined or revoked."""
+    """A pending invitation. The row is deleted once accepted or revoked."""
     __tablename__ = "invitations"
     __table_args__ = (
         UniqueConstraint("org_id", "email"),
@@ -106,6 +106,7 @@ class Invitation(Base):
     org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
     email: Mapped[str] = mapped_column(String(320), index=True)
     role_id: Mapped[str] = mapped_column(String(36))
+    code_hash: Mapped[str] = mapped_column(String(64), unique=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

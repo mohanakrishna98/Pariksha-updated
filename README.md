@@ -38,8 +38,9 @@ python -m playwright install
 | `PORT` | HTTP port. Defaults to `10000`. |
 | `EXECUTOR_SECRET` | Protects `/run-test`, `/execute-test`, and `/scan`. |
 | `EXTERNAL_API_KEY` | API key for `/api/external/run`. Falls back to `EXECUTOR_SECRET`. |
-| `DATABASE_URL` | PostgreSQL URL. Set together with `IDENTITY_JWT_SECRET` to turn on multi-tenancy. |
-| `IDENTITY_JWT_SECRET` | Secret (32+ characters) shared with BuildAI's server to sign user tokens. |
+| `DATABASE_URL` | PostgreSQL URL. Set together with `BUILDAI_APP_ID` to turn on multi-tenancy. |
+| `BUILDAI_APP_ID` | ID of the BuildAI app whose logins are accepted. |
+| `BUILDAI_BASE_URL` | Optional. Defaults to `https://www.buildai.space`. |
 | `TEST_UPLOAD_DIR` | With multi-tenancy, upload steps read only `<TEST_UPLOAD_DIR>/<organization id>/`. Defaults to `uploads`. |
 | `OPENAI_API_KEY` | Enables OpenAI vision checks. |
 | `ANTHROPIC_API_KEY` | Enables Anthropic/Claude vision checks. |
@@ -147,27 +148,17 @@ Set `EXTERNAL_API_KEY` or `EXECUTOR_SECRET` to enable this route.
 ## Multi-tenancy
 
 An organization has workspaces, a workspace has projects and members, and a project has releases.
-Turn it on by setting both `DATABASE_URL` and `IDENTITY_JWT_SECRET`; tables are created at startup.
+Turn it on by setting both `DATABASE_URL` and `BUILDAI_APP_ID`; tables are created at startup.
 With neither set, the service behaves as before and `/api/v1` returns 503. Use PostgreSQL in
 production: a SQLite file (`sqlite:///pariksha.db`, fine locally) is lost when most hosts redeploy.
 
 ### Identifying the user
 
-BuildAI signs users in. Its **server** then sends a short-lived HS256 token with each request.
-Never put the secret in browser code, and take the user from the session, not from request input.
+BuildAI signs users in. The app sends the user's BuildAI login token straight to this service as
+`Authorization: Bearer <token>`, and this service asks BuildAI whose it is. No BuildAI function or shared
+secret is needed. Answers are cached for a minute, so a logout can take that long to apply here.
 
-```ts
-import jwt from "jsonwebtoken";
-
-const token = jwt.sign(
-  { sub: user.id, email: user.email, email_verified: user.emailVerified, name: user.name },
-  process.env.IDENTITY_JWT_SECRET!,
-  { algorithm: "HS256", expiresIn: "5m" },
-);
-// headers: { Authorization: `Bearer ${token}` }
-```
-
-`email_verified` must be `true`, because invitations are matched by email address.
+Only the BuildAI user ID is trusted. BuildAI's own `role`, `organizationName` and email fields never grant access.
 
 ### Who can see what
 
@@ -193,9 +184,7 @@ Access levels are `none`, `view` and `read_write`. Running a test or scan needs 
 | Path | Methods | Body |
 | --- | --- | --- |
 | `/me` | GET | |
-| `/me/invitations` | GET | |
-| `/me/invitations/{id}/accept` | POST | |
-| `/me/invitations/{id}` | DELETE (decline) | |
+| `/invitations/accept` | POST | `code` |
 | `/organizations` | GET, POST | `name` |
 | `/organizations/{org}` | GET, PATCH | `name` |
 | `/organizations/{org}/roles` | GET, POST | `name`, `permissions` |
@@ -215,21 +204,21 @@ Access levels are `none`, `view` and `read_write`. Running a test or scan needs 
 
 A project is `active` (default) or `archived`; a release is `draft` (default), `active` or `archived`.
 
-Invitations last 7 days. No email is sent: show `/me/invitations` after sign-in, or send your own email.
+Creating an invitation returns a one-time `code`, shown only once. Send it to the person; whoever holds it can
+join, so treat it like a password. It lasts 7 days, and revoking or repeating the invitation cancels it.
 
 ### Running tests
 
-`/run-test`, `/execute-test` and `/scan` then need the user token and a top-level `projectId`, as well as
-`X-API-Key` if `EXECUTOR_SECRET` is set. A `runId` belongs to the first project that uses it.
+`/run-test`, `/execute-test` and `/scan` then need the user's login token and a top-level `projectId`.
+`EXECUTOR_SECRET` is not used on these routes in this mode, so the app can call them directly. A `runId`
+belongs to the first project that uses it.
 `/api/external/run` still uses one key that belongs to no organization, so its runs cannot use OTP steps;
 do not give that key to customers.
 
 ### Data stored in BuildAI
 
-This service protects only what goes through it. For test cases, results and anything else in BuildAI's own
-database, store the project ID from this API on each record and have BuildAI's server call
-`GET /projects/{project}` with the user's token before reading or writing: a `404` means no access, and
-`permissions` gives the allowed level.
+This service protects only what goes through it. BuildAI's entity permissions (everyone, admin, creator or
+nobody) cannot express workspaces, so data that a team shares has to be stored here, not in BuildAI entities.
 
 ## Tests
 

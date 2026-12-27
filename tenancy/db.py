@@ -1,3 +1,5 @@
+import re
+
 from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
@@ -7,7 +9,7 @@ from tenancy.models import Base
 
 _engine: AsyncEngine | None = None
 _sessions: async_sessionmaker[AsyncSession] | None = None
-_jwt_secret = ""
+_app_id = _base_url = ""
 
 
 def _async_url(database_url: str):
@@ -25,17 +27,17 @@ def _async_url(database_url: str):
     return url
 
 
-def configure(database_url: str, jwt_secret: str) -> None:
+def configure(database_url: str, app_id: str, base_url: str = "https://www.buildai.space") -> None:
     """Turn tenancy on when both settings are present; refuse a half-configured setup."""
-    global _engine, _sessions, _jwt_secret
-    if not database_url and not jwt_secret:
+    global _engine, _sessions, _app_id, _base_url
+    if not database_url and not app_id:
         _engine = _sessions = None
-        _jwt_secret = ""
+        _app_id = _base_url = ""
         return
-    if not database_url or not jwt_secret:
-        raise RuntimeError("Set both DATABASE_URL and IDENTITY_JWT_SECRET to enable multi-tenancy, or neither")
-    if len(jwt_secret) < 32:
-        raise RuntimeError("IDENTITY_JWT_SECRET must be at least 32 characters")
+    if not database_url or not app_id:
+        raise RuntimeError("Set both DATABASE_URL and BUILDAI_APP_ID to enable multi-tenancy, or neither")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", app_id) or not base_url.startswith("https://"):
+        raise RuntimeError("BUILDAI_APP_ID or BUILDAI_BASE_URL is not valid")
 
     engine = create_async_engine(_async_url(database_url), pool_pre_ping=True)
     if engine.dialect.name == "sqlite":
@@ -44,15 +46,15 @@ def configure(database_url: str, jwt_secret: str) -> None:
             connection.execute("PRAGMA foreign_keys=ON")
     _engine = engine
     _sessions = async_sessionmaker(engine, expire_on_commit=False)
-    _jwt_secret = jwt_secret
+    _app_id, _base_url = app_id, base_url
 
 
 def enabled() -> bool:
     return _engine is not None
 
 
-def jwt_secret() -> str:
-    return _jwt_secret
+def buildai_app() -> tuple[str, str]:
+    return _app_id, _base_url
 
 
 def session() -> AsyncSession:

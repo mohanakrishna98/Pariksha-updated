@@ -24,7 +24,8 @@ EXTERNAL_API_KEY = os.environ.get("EXTERNAL_API_KEY") or EXECUTOR_SECRET
 
 # Multi-tenancy is on when both of these are set (see README).
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
-IDENTITY_JWT_SECRET = os.environ.get("IDENTITY_JWT_SECRET", "")
+BUILDAI_APP_ID = os.environ.get("BUILDAI_APP_ID", "")
+BUILDAI_BASE_URL = os.environ.get("BUILDAI_BASE_URL", "https://www.buildai.space").rstrip("/")
 # With multi-tenancy on, upload steps may only read <TEST_UPLOAD_DIR>/<organization id>/.
 TEST_UPLOAD_DIR = os.environ.get("TEST_UPLOAD_DIR", "uploads")
 

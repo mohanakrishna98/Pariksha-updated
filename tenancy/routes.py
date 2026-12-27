@@ -1,3 +1,5 @@
+import hashlib
+import secrets
 from datetime import timedelta
 from functools import wraps
 
@@ -8,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from tenancy import db
 from tenancy.access import (
     ADMIN_PERMISSIONS, DEFAULT_ROLES, LEVELS, NONE, READ_WRITE, RESOURCES, VIEW,
-    current_user, get_organization, get_project, get_release, get_workspace, require, visible_workspaces,
+    authenticate, current_user, get_organization, get_project, get_release, get_workspace, require, visible_workspaces,
 )
 from tenancy.errors import ApiError
 from tenancy.models import (
@@ -28,9 +30,10 @@ def endpoint(path: str, method: str = "GET", status: int = 200):
     def decorate(handler):
         @wraps(handler)
         async def view(**ids):
+            profile = await authenticate()
             try:
                 async with db.session() as session, session.begin():
-                    user = await current_user(session)
+                    user = await current_user(session, profile)
                     result = await handler(session, user, **ids)
             except IntegrityError:
                 raise ApiError(409, "This conflicts with existing data") from None
@@ -132,38 +135,22 @@ async def me(session, user):
     return {"id": user.id, "email": user.email, "name": user.name}
 
 
-def _open_invitations(user):
-    return select(Invitation).where(Invitation.email == user.email, Invitation.expires_at > utcnow())
+def _hash_code(code: str) -> str:
+    return hashlib.sha256(code.encode()).hexdigest()
 
 
-@endpoint("/me/invitations")
-async def my_invitations(session, user):
-    rows = await session.execute(
-        _open_invitations(user)
-        .add_columns(Organization, Role)
-        .join(Organization, Organization.id == Invitation.org_id)
-        .join(Role, Role.id == Invitation.role_id)
-    )
-    return [
-        {"id": row.Invitation.id, "organization": row.Organization.name, "role": row.Role.name,
-         "expiresAt": row.Invitation.expires_at.isoformat()}
-        for row in rows
-    ]
-
-
-async def _my_invitation(session, user, invitation_id) -> Invitation:
+@endpoint("/invitations/accept", "POST")
+async def accept_invitation(session, user):
+    """Join with the one-time code from an Admin. The code, not the email, is the proof."""
+    code = _text(await _body(), "code")
     # Locked so that accepting cannot overlap with an Admin revoking it.
     invitation = await session.scalar(
-        _open_invitations(user).where(Invitation.id == invitation_id).with_for_update()
+        select(Invitation)
+        .where(Invitation.code_hash == _hash_code(code), Invitation.expires_at > utcnow())
+        .with_for_update()
     )
     if invitation is None:
-        raise ApiError(404, "Invitation not found")
-    return invitation
-
-
-@endpoint("/me/invitations/<invitation_id>/accept", "POST")
-async def accept_invitation(session, user, invitation_id):
-    invitation = await _my_invitation(session, user, invitation_id)
+        raise ApiError(404, "This invitation is not valid or has expired")
     workspace_ids = list(await session.scalars(
         select(InvitationWorkspace.workspace_id).where(InvitationWorkspace.invitation_id == invitation.id)
     ))
@@ -176,11 +163,6 @@ async def accept_invitation(session, user, invitation_id):
     await session.delete(invitation)
     await session.flush()
     return _organization(*await get_organization(session, user, invitation.org_id))
-
-
-@endpoint("/me/invitations/<invitation_id>", "DELETE")
-async def decline_invitation(session, user, invitation_id):
-    await session.delete(await _my_invitation(session, user, invitation_id))
 
 
 # --- Organizations ---------------------------------------------------------
@@ -358,7 +340,8 @@ async def list_invitations(session, user, org_id):
 
 @endpoint("/organizations/<org_id>/invitations", "POST", 201)
 async def invite(session, user, org_id):
-    """Invite an email address; inviting it again replaces the earlier invitation."""
+    """Create an invitation. Its code is shown only in this response; inviting the
+    same address again replaces the earlier invitation and its code."""
     await get_organization(session, user, org_id, admin=True)
     body = await _body()
     email = _text(body, "email", limit=320).lower()
@@ -382,8 +365,9 @@ async def invite(session, user, org_id):
         raise ApiError(409, "This person is already a member; add them to the workspace instead")
 
     await session.execute(delete(Invitation).where(Invitation.org_id == org_id, Invitation.email == email))
+    code = secrets.token_urlsafe(24)
     invitation = Invitation(
-        org_id=org_id, email=email, role_id=role.id, expires_at=utcnow() + INVITATION_LIFETIME
+        org_id=org_id, email=email, role_id=role.id, code_hash=_hash_code(code), expires_at=utcnow() + INVITATION_LIFETIME
     )
     session.add(invitation)
     await session.flush()
@@ -391,7 +375,7 @@ async def invite(session, user, org_id):
         InvitationWorkspace(org_id=org_id, invitation_id=invitation.id, workspace_id=workspace_id)
         for workspace_id in workspace_ids
     )
-    return _invitation(invitation, workspace_ids)
+    return {**_invitation(invitation, workspace_ids), "code": code}
 
 
 @endpoint("/organizations/<org_id>/invitations/<invitation_id>", "DELETE")

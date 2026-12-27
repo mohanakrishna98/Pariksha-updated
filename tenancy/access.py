@@ -1,7 +1,6 @@
 """Who is calling, and what may they see? Every tenant lookup goes through this module."""
 import re
 
-import jwt
 from quart import request
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -9,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from tenancy import db
 from tenancy.errors import ApiError
+from tenancy.identity import fetch_profile
 from tenancy.models import Organization, OrgMember, Project, Release, Role, RunClaim, User, Workspace, WorkspaceMember
 
 NONE, VIEW, READ_WRITE = "none", "view", "read_write"
@@ -29,27 +29,19 @@ DEFAULT_ROLES = {
 ADMIN_PERMISSIONS = {resource: READ_WRITE for resource in RESOURCES}
 
 
-async def current_user(session: AsyncSession) -> User:
-    """Verify the bearer token signed by BuildAI's server and load (or create) its user."""
+async def authenticate() -> dict:
+    """Identify the caller. Runs before a database session opens, as it calls BuildAI."""
+    if not db.enabled():
+        raise ApiError(503, "Multi-tenancy is not configured")
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not token:
-        raise ApiError(401, "A bearer token is required")
-    try:
-        claims = jwt.decode(
-            token.strip(), db.jwt_secret(), algorithms=["HS256"], options={"require": ["exp", "sub", "email"]}
-        )
-    except jwt.PyJWTError:
-        raise ApiError(401, "Invalid or expired token") from None
+    if scheme.lower() != "bearer" or not token.strip():
+        raise ApiError(401, "Please sign in")
+    return await fetch_profile(token.strip())
 
-    user_id = claims["sub"]
-    email = str(claims["email"] or "").strip().lower()
-    if not user_id or not email:
-        raise ApiError(401, "Invalid or expired token")
-    # Invitations are matched by email, so an unverified address could hijack one.
-    if claims.get("email_verified") is not True:
-        raise ApiError(403, "Email address is not verified")
-    name = str(claims.get("name") or "")[:200]
 
+async def current_user(session: AsyncSession, profile: dict) -> User:
+    """Load (or create) the user behind a profile from authenticate()."""
+    user_id, email, name = profile["id"], profile["email"], profile["name"]
     user = await session.get(User, user_id)
     if user is None:
         try:
@@ -149,8 +141,9 @@ async def authorize_execution(payload) -> str | None:
     if not db.enabled():
         return None
     payload = payload if isinstance(payload, dict) else {}
+    profile = await authenticate()
     async with db.session() as session, session.begin():
-        user = await current_user(session)
+        user = await current_user(session, profile)
         project_id = payload.get("projectId")
         if not isinstance(project_id, str) or not project_id:
             raise ApiError(400, "'projectId' is required")
