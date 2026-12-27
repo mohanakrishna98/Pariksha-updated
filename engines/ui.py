@@ -5,6 +5,7 @@ import tempfile
 import httpx
 from playwright.async_api import async_playwright, TimeoutError as PWTimeoutError
 from utils.browser import create_browser_context, apply_playwright_stealth
+from utils.guards import require_web_url, resolve_upload
 from config import BUILD_AI_API_TOKEN, BUILD_AI_API_URL, BUILD_AI_TEST_RUN_URL, logger
 
 
@@ -326,7 +327,7 @@ async def run_playwright_test(test_data: dict):
 
                     try:
                         if action == "navigate":
-                            await page.goto(url, wait_until="domcontentloaded")
+                            await page.goto(require_web_url(url), wait_until="domcontentloaded")
                             await page.wait_for_load_state("networkidle")
                             results.append(f"Step {i+1}: Navigated to {url}")
 
@@ -440,9 +441,8 @@ async def run_playwright_test(test_data: dict):
                             file_path = _step_value(step, "file", "file_path", "value")
                             if not file_path:
                                 raise ValueError("Upload step needs file or file_path")
-                            # File inputs are often hidden behind a styled button.
-                            loc = await _locator_for(scope, selector, t_desc, state="attached")
-                            await loc.set_input_files(file_path)
+                            loc = _locator_for(scope, selector, t_desc)
+                            await loc.set_input_files(resolve_upload(file_path, test_data.get("uploadRoot")))
                             results.append(f"Step {i+1}: Uploaded file")
 
                         elif action in ("scroll", "scroll_to"):
