@@ -127,9 +127,18 @@ def _step_value(step: dict, *keys, default=""):
     return default
 
 
+def _has_selector(selector: str | None) -> bool:
+    """":root" is a placeholder for "no specific element"."""
+    return bool(selector) and selector.lower() != ":root"
+
+
 def _locator_for(scope, selector: str, description: str, role: str | None = None):
     """Build a tolerant locator from an explicit selector and accessible text."""
     clean_name = _short_name(description)
+    if _has_selector(selector) and not clean_name:
+        # An empty name matches every element, so it is no fallback at all.
+        return scope.locator(selector).first
+
     first_word = _first_word(clean_name)
     if role:
         fuzzy_loc = scope.get_by_role(role, name=clean_name, exact=False)
@@ -138,9 +147,17 @@ def _locator_for(scope, selector: str, description: str, role: str | None = None
 
     if first_word and first_word != clean_name:
         fuzzy_loc = fuzzy_loc.or_(scope.get_by_text(first_word, exact=False))
-    if selector and selector.lower() != ":root":
+    if _has_selector(selector):
         return scope.locator(selector).or_(fuzzy_loc).first
     return fuzzy_loc.first
+
+
+def _assertion_locator(scope, selector: str, description: str, role: str | None = None):
+    """Locate an assertion's target. An explicit selector is exact: falling back
+    to another element would let the assertion pass or fail for the wrong reason."""
+    if _has_selector(selector):
+        return scope.locator(selector).first
+    return _locator_for(scope, selector, description, role=role)
 
 
 async def _assert_cart_item_removed(scope, step: dict) -> str:
@@ -458,8 +475,10 @@ async def run_playwright_test(test_data: dict):
                             results.append(f"Step {i+1}: Set checkbox/toggle '{t_desc}' to {checked}")
 
                         elif action in ("verify_text", "assert_text", "assert"):
-                            expected = str(_step_value(step, "expected_value", "value", "data", default=_extract_quoted(description) or t_desc))
-                            has_selector = bool(selector) and selector.lower() != ":root"
+                            has_selector = _has_selector(selector)
+                            # With a selector, the target description names the element, not its text.
+                            fallback_text = _extract_quoted(description) or ("" if has_selector else t_desc)
+                            expected = str(_step_value(step, "expected_value", "value", "data", default=fallback_text))
 
                             # Empty text matches the whole page, so never search for it.
                             if not expected and not has_selector:
@@ -467,7 +486,7 @@ async def run_playwright_test(test_data: dict):
                             if not expected:
                                 loc = scope.locator(selector).first
                             elif has_selector:
-                                loc = scope.locator(selector).or_(scope.get_by_text(expected, exact=False)).first
+                                loc = scope.locator(selector).filter(has_text=expected).first
                             else:
                                 loc = scope.get_by_text(expected, exact=False).first
 
@@ -484,12 +503,12 @@ async def run_playwright_test(test_data: dict):
                             results.append(f"Step {i+1}: Verified '{expected}' is absent")
 
                         elif action in ("assert_visible", "verify_visible"):
-                            loc = _locator_for(scope, selector, t_desc)
+                            loc = _assertion_locator(scope, selector, t_desc)
                             await loc.wait_for(state="visible", timeout=7000)
                             results.append(f"Step {i+1}: Verified '{t_desc or selector}' is visible")
 
                         elif action in ("assert_hidden", "verify_hidden"):
-                            loc = _locator_for(scope, selector, t_desc)
+                            loc = _assertion_locator(scope, selector, t_desc)
                             await loc.wait_for(state="hidden", timeout=7000)
                             results.append(f"Step {i+1}: Verified '{t_desc or selector}' is hidden")
 
@@ -508,7 +527,7 @@ async def run_playwright_test(test_data: dict):
 
                         elif action in ("assert_value", "verify_value"):
                             expected_value = str(_step_value(step, "expected_value", "value", "data"))
-                            loc = _locator_for(scope, selector, t_desc, role="textbox")
+                            loc = _assertion_locator(scope, selector, t_desc, role="textbox")
                             actual_value = await loc.input_value()
                             if actual_value != expected_value:
                                 raise AssertionError(f"Expected value '{expected_value}', got '{actual_value}'")
@@ -517,7 +536,7 @@ async def run_playwright_test(test_data: dict):
                         elif action in ("assert_attribute", "verify_attribute"):
                             attribute = _step_value(step, "attribute", "attribute_name", default="href")
                             expected_attribute = str(_step_value(step, "expected_value", "value", "data"))
-                            loc = _locator_for(scope, selector, t_desc)
+                            loc = _assertion_locator(scope, selector, t_desc)
                             actual_attribute = await loc.get_attribute(attribute)
                             if actual_attribute != expected_attribute:
                                 raise AssertionError(f"Expected {attribute}='{expected_attribute}', got '{actual_attribute}'")
@@ -527,7 +546,7 @@ async def run_playwright_test(test_data: dict):
                             expected_count = _coerce_int(_step_value(step, "expected_count", "expected_value", "value"))
                             if expected_count is None:
                                 raise ValueError("Count assertion needs expected_count")
-                            loc = scope.locator(selector).or_(scope.get_by_text(t_desc, exact=False)).first if selector else scope.get_by_text(t_desc, exact=False)
+                            loc = scope.locator(selector) if _has_selector(selector) else scope.get_by_text(t_desc, exact=False)
                             actual_count = await loc.count()
                             if actual_count != expected_count:
                                 raise AssertionError(f"Expected count {expected_count}, got {actual_count}")
