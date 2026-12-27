@@ -132,13 +132,9 @@ def _has_selector(selector: str | None) -> bool:
     return bool(selector) and selector.lower() != ":root"
 
 
-def _locator_for(scope, selector: str, description: str, role: str | None = None):
-    """Build a tolerant locator from an explicit selector and accessible text."""
+def _fuzzy_locator(scope, description: str, role: str | None = None):
+    """Match elements by accessible text, tolerating imprecise descriptions."""
     clean_name = _short_name(description)
-    if _has_selector(selector) and not clean_name:
-        # An empty name matches every element, so it is no fallback at all.
-        return scope.locator(selector).first
-
     first_word = _first_word(clean_name)
     if role:
         fuzzy_loc = scope.get_by_role(role, name=clean_name, exact=False)
@@ -147,13 +143,11 @@ def _locator_for(scope, selector: str, description: str, role: str | None = None
 
     if first_word and first_word != clean_name:
         fuzzy_loc = fuzzy_loc.or_(scope.get_by_text(first_word, exact=False))
-    if _has_selector(selector):
-        return scope.locator(selector).or_(fuzzy_loc).first
-    return fuzzy_loc.first
+    return fuzzy_loc
 
 
-async def _action_locator(scope, selector: str, description: str, fuzzy_loc):
-    """Pick the element to act on: the selector's own match when it appears,
+async def _action_locator(scope, selector: str, description: str, fuzzy_loc, state: str = "visible"):
+    """Pick the element to act on: the selector's own match when it reaches `state`,
     otherwise the fuzzy match, so a stale selector can still be recovered."""
     if not _has_selector(selector):
         return fuzzy_loc.first
@@ -163,10 +157,15 @@ async def _action_locator(scope, selector: str, description: str, fuzzy_loc):
         return exact_loc.first
     try:
         # A plain "selector or fuzzy" locator would take whichever is first in the DOM.
-        await exact_loc.first.wait_for(state="visible", timeout=2000)
+        await exact_loc.first.wait_for(state=state, timeout=2000)
         return exact_loc.first
     except PWTimeoutError:
         return exact_loc.or_(fuzzy_loc).first
+
+
+async def _locator_for(scope, selector: str, description: str, role: str | None = None, state: str = "visible"):
+    """Locate an action's target from an explicit selector and accessible text."""
+    return await _action_locator(scope, selector, description, _fuzzy_locator(scope, description, role), state)
 
 
 def _assertion_locator(scope, selector: str, description: str, role: str | None = None):
@@ -174,7 +173,7 @@ def _assertion_locator(scope, selector: str, description: str, role: str | None 
     to another element would let the assertion pass or fail for the wrong reason."""
     if _has_selector(selector):
         return scope.locator(selector).first
-    return _locator_for(scope, selector, description, role=role)
+    return _fuzzy_locator(scope, description, role).first
 
 
 async def _assert_cart_item_removed(scope, step: dict) -> str:
@@ -417,7 +416,7 @@ async def run_playwright_test(test_data: dict):
                             await page.wait_for_timeout(500)
 
                         elif action in ("select", "select_option"):
-                            loc = _locator_for(scope, selector, t_desc, role="combobox")
+                            loc = await _locator_for(scope, selector, t_desc, role="combobox")
                             await loc.wait_for(state="visible", timeout=10000)
                             try:
                                 await loc.select_option(value)
@@ -427,13 +426,13 @@ async def run_playwright_test(test_data: dict):
                             results.append(f"Step {i+1}: Selected '{value}'")
 
                         elif action in ("hover", "mouse_over"):
-                            loc = _locator_for(scope, selector, t_desc)
+                            loc = await _locator_for(scope, selector, t_desc)
                             await loc.wait_for(state="visible", timeout=10000)
                             await loc.hover()
                             results.append(f"Step {i+1}: Hovered over '{_short_name(t_desc)}'")
 
                         elif action in ("press", "key_press"):
-                            loc = _locator_for(scope, selector, t_desc) if selector or t_desc else scope.locator("body")
+                            loc = await _locator_for(scope, selector, t_desc) if selector or t_desc else scope.locator("body")
                             await loc.press(str(_step_value(step, "key", "value")))
                             results.append(f"Step {i+1}: Pressed '{_step_value(step, 'key', 'value')}'")
 
@@ -441,14 +440,15 @@ async def run_playwright_test(test_data: dict):
                             file_path = _step_value(step, "file", "file_path", "value")
                             if not file_path:
                                 raise ValueError("Upload step needs file or file_path")
-                            loc = _locator_for(scope, selector, t_desc)
+                            # File inputs are often hidden behind a styled button.
+                            loc = await _locator_for(scope, selector, t_desc, state="attached")
                             await loc.set_input_files(file_path)
                             results.append(f"Step {i+1}: Uploaded file")
 
                         elif action in ("scroll", "scroll_to"):
                             amount = _coerce_int(_step_value(step, "amount", "value", default=600), 600)
                             if selector or t_desc:
-                                loc = _locator_for(scope, selector, t_desc)
+                                loc = await _locator_for(scope, selector, t_desc)
                                 await loc.scroll_into_view_if_needed()
                             else:
                                 await page.mouse.wheel(0, amount)
@@ -562,7 +562,7 @@ async def run_playwright_test(test_data: dict):
                             results.append(f"Step {i+1}: Verified count is {actual_count}")
 
                         elif action in ("remove_from_cart", "cart_remove", "remove_cart_item"):
-                            loc = _locator_for(scope, selector, t_desc, role="button")
+                            loc = await _locator_for(scope, selector, t_desc, role="button")
                             await loc.wait_for(state="visible", timeout=10000)
                             await loc.click()
                             await page.wait_for_timeout(500)

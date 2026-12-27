@@ -43,7 +43,9 @@ class FakeLocator:
     async def wait_for(self, state="visible", timeout=None):
         if state == "hidden" and self.matches:
             raise PWTimeoutError("element is still visible")
-        if state == "visible" and not self.matches:
+        if state == "visible" and not any(not m.get("hidden") for m in self.matches):
+            raise PWTimeoutError("no matching element")
+        if state == "attached" and not self.matches:
             raise PWTimeoutError("no matching element")
 
     def record(self, action):
@@ -56,6 +58,18 @@ class FakeLocator:
 
     async def fill(self, value):
         self.record("fill")
+
+    async def hover(self):
+        self.record("hover")
+
+    async def press(self, key):
+        self.record("press")
+
+    async def select_option(self, value, timeout=None):
+        self.record("select")
+
+    async def set_input_files(self, path):
+        self.record("upload")
 
     async def scroll_into_view_if_needed(self):
         self.record("scroll")
@@ -120,6 +134,8 @@ class FakePage(FakeScope):
         "#row": {"text": "Row one"},
         "#row2": {"text": "Row two"},
         "#guide": {"text": "Docs guide", "href": "/guide"},
+        "#cv-help": {"id": "cv-help", "text": "Resume tips"},
+        "#cv": {"id": "cv", "text": "", "hidden": True},
         "#save": {"id": "save", "text": "Save", "role": "button"},
         "#save-all": {"id": "save-all", "text": "Save all", "role": "button"},
     }
@@ -219,6 +235,29 @@ class UiExpectedValueTests(unittest.IsolatedAsyncioTestCase):
         await self.assert_acts_on("click", "save", action="click", selector="#stale", target="save button")
         await self.assert_acts_on("click", "save", action="click", target="save button")
         await self.assert_acts_on("fill", "nickname", action="type", selector="#stale", target="nickname", value="x")
+
+    async def test_other_actions_use_the_selected_element(self):
+        cases = {
+            "select": ("select", {"value": "B"}),
+            "select_option": ("select", {"value": "B"}),
+            "hover": ("hover", {}),
+            "press": ("press", {"key": "Enter"}),
+            "scroll": ("scroll", {}),
+            "remove_from_cart": ("click", {"product": "Mug"}),
+        }
+        for action, (event, extra) in cases.items():
+            with self.subTest(action=action):
+                # "save" also matches the earlier #save button.
+                await self.assert_acts_on(
+                    event, "save-all", action=action, selector="#save-all", target="save changes button", **extra
+                )
+                await self.assert_acts_on(event, "save-all", action=action, selector="#save-all", **extra)
+                await self.assert_acts_on(
+                    event, "save", action=action, selector="#stale", target="save changes button", **extra
+                )
+
+    async def test_upload_uses_the_selected_input_even_when_hidden(self):
+        await self.assert_acts_on("upload", "cv", action="upload", selector="#cv", target="resume", file="cv.pdf")
 
     async def test_click_with_only_a_stale_selector_fails(self):
         await self.assert_step("FAILED", "no matching element", action="click", selector="#stale")
