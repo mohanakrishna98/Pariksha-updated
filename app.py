@@ -72,7 +72,7 @@ def _normalize_step(step: dict) -> dict:
         "description": _first_present(step, "description", "notes", default=""),
         "url": _first_present(step, "url", default=""),
         "method": _first_present(step, "method", default="GET"),
-        "expected_value": _first_present(step, "expected_value", "expectedValue", default=200),
+        "expected_value": _first_present(step, "expected_value", "expectedValue", default=""),
     }
 
     # Preserve optional action-specific fields used by generic UI workflows.

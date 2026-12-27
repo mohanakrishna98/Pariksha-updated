@@ -320,7 +320,7 @@ async def run_playwright_test(test_data: dict):
                                 or step.get("expected_status_code")
                                 or step.get("expectedStatusCode")
                                 or step.get("data")
-                                or ""
+                                or 200
                             )
                             try:
                                 expected_code = int(expected_value)
@@ -458,26 +458,26 @@ async def run_playwright_test(test_data: dict):
                             results.append(f"Step {i+1}: Set checkbox/toggle '{t_desc}' to {checked}")
 
                         elif action in ("verify_text", "assert_text", "assert"):
-                            expected = (
-                                step.get("expected_value")
-                                or step.get("value")
-                                or step.get("data")
-                                or _extract_quoted(description)
-                                or t_desc
-                            )
+                            expected = str(_step_value(step, "expected_value", "value", "data", default=_extract_quoted(description) or t_desc))
+                            has_selector = bool(selector) and selector.lower() != ":root"
 
-                            fuzzy_loc = scope.get_by_text(expected, exact=False)
-
-                            if selector and selector.lower() != ":root":
-                                loc = scope.locator(selector).or_(fuzzy_loc).first
+                            # Empty text matches the whole page, so never search for it.
+                            if not expected and not has_selector:
+                                raise ValueError("Text assertion needs expected_value, value or a selector")
+                            if not expected:
+                                loc = scope.locator(selector).first
+                            elif has_selector:
+                                loc = scope.locator(selector).or_(scope.get_by_text(expected, exact=False)).first
                             else:
-                                loc = fuzzy_loc.first
+                                loc = scope.get_by_text(expected, exact=False).first
 
                             await loc.wait_for(state="visible", timeout=7000)
-                            results.append(f"Step {i+1}: Verified '{expected}' is visible")
+                            results.append(f"Step {i+1}: Verified '{expected or selector}' is visible")
 
                         elif action in ("assert_text_absent", "verify_text_absent", "assert_not_text"):
                             expected = _step_value(step, "expected_value", "value", "data", default=_extract_quoted(description) or t_desc)
+                            if expected == "":
+                                raise ValueError("Text absence assertion needs expected_value or value")
                             loc = scope.get_by_text(str(expected), exact=False).first
                             if await loc.count() > 0 and await loc.is_visible():
                                 raise AssertionError(f"'{expected}' is still visible")
