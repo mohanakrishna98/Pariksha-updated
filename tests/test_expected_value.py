@@ -1,4 +1,4 @@
-"""Regression tests for what UI and API assertions compare, and against which element.
+"""Regression tests for the values and elements that normalized steps act on.
 
 Every test goes through normalize_payload, because the default HTTP 200
 expectation leaked into UI steps in the gap between it and the engines.
@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import httpx
+from playwright.async_api import TimeoutError as PWTimeoutError
 
 from app import normalize_payload
 from engines.api import run_api_test
@@ -16,6 +17,8 @@ from engines.ui import run_playwright_test
 
 class FakeLocator:
     """A locator holding the elements it matched: dicts of text/value/attributes."""
+
+    events = []  # (action, element id) pairs, reset for each step
 
     def __init__(self, matches):
         self.matches = matches
@@ -26,7 +29,7 @@ class FakeLocator:
 
     def or_(self, other):
         # As in Playwright, the union is in document order, not selector first.
-        return FakeLocator([e for e in FakePage.ELEMENTS.values() if e in self.matches or e in other.matches])
+        return FakeLocator([e for e in ALL_ELEMENTS if e in self.matches or e in other.matches])
 
     def filter(self, has_text):
         return FakeLocator([m for m in self.matches if has_text.lower() in m["text"].lower()])
@@ -39,9 +42,26 @@ class FakeLocator:
 
     async def wait_for(self, state="visible", timeout=None):
         if state == "hidden" and self.matches:
-            raise AssertionError("element is still visible")
+            raise PWTimeoutError("element is still visible")
         if state == "visible" and not self.matches:
-            raise AssertionError("no matching element")
+            raise PWTimeoutError("no matching element")
+
+    def record(self, action):
+        if not self.matches:
+            raise PWTimeoutError("no matching element")
+        self.events.append((action, self.matches[0]["id"]))
+
+    async def click(self):
+        self.record("click")
+
+    async def fill(self, value):
+        self.record("fill")
+
+    async def scroll_into_view_if_needed(self):
+        self.record("scroll")
+
+    async def evaluate(self, expression):
+        return {} if "autocomplete" in expression else "input"
 
     async def input_value(self):
         return self.matches[0]["value"]
@@ -50,16 +70,14 @@ class FakeLocator:
         return self.matches[0].get(name)
 
 
-class FakePage:
-    ELEMENTS = {
-        "#status": {"text": "LIVE"},
-        "#name": {"text": "", "label": "Name", "value": "bob"},
-        "#nickname": {"text": "", "label": "Nickname", "value": "bobby"},
-        "#link": {"text": "Docs", "href": "/docs"},
-        "#row": {"text": "Row one"},
-        "#row2": {"text": "Row two"},
-        "#guide": {"text": "Docs guide", "href": "/guide"},
-    }
+class FakeScope:
+    """A document: the page itself or an iframe inside it."""
+
+    ELEMENTS = {}
+    FRAMES = {}
+
+    def frame_locator(self, selector):
+        return self.FRAMES[selector]()
 
     def locator(self, selector):
         return FakeLocator([self.ELEMENTS[s] for s in selector.split(", ") if s in self.ELEMENTS])
@@ -69,15 +87,54 @@ class FakePage:
         return FakeLocator([e for e in self.ELEMENTS.values() if str(text).lower() in e["text"].lower()])
 
     def get_by_role(self, role, name="", exact=False):
-        if role != "textbox":
-            return FakeLocator([])
-        return FakeLocator([e for e in self.ELEMENTS.values() if "label" in e and name.lower() in e["label"].lower()])
+        if role == "textbox":
+            return self.get_by_label(name)
+        return FakeLocator([e for e in self.ELEMENTS.values() if e.get("role") == role and name.lower() in e["text"].lower()])
+
+    def get_by_label(self, text, exact=False):
+        return FakeLocator([e for e in self.ELEMENTS.values() if "label" in e and text.lower() in e["label"].lower()])
+
+    def get_by_placeholder(self, text, exact=False):
+        return FakeLocator([])
+
+
+class InnerFrame(FakeScope):
+    ELEMENTS = {"#pin": {"id": "pin", "text": "", "label": "Pin", "value": ""}}
+
+
+class PaymentFrame(FakeScope):
+    ELEMENTS = {
+        "#card": {"id": "card", "text": "", "label": "Card", "value": ""},
+        "#pay": {"id": "pay", "text": "Pay now", "role": "button"},
+    }
+    FRAMES = {"#inner": InnerFrame}
+
+
+class FakePage(FakeScope):
+    FRAMES = {"#payment": PaymentFrame}
+    ELEMENTS = {
+        "#status": {"text": "LIVE"},
+        "#name": {"id": "name", "text": "", "label": "Name", "value": "bob"},
+        "#nickname": {"id": "nickname", "text": "", "label": "Nickname", "value": "bobby"},
+        "#link": {"text": "Docs", "href": "/docs"},
+        "#row": {"text": "Row one"},
+        "#row2": {"text": "Row two"},
+        "#guide": {"text": "Docs guide", "href": "/guide"},
+        "#save": {"id": "save", "text": "Save", "role": "button"},
+        "#save-all": {"id": "save-all", "text": "Save all", "role": "button"},
+    }
+
+    async def wait_for_load_state(self, state):
+        return None
 
     async def wait_for_timeout(self, timeout):
         return None
 
     async def screenshot(self, **kwargs):
         return b""
+
+
+ALL_ELEMENTS = [e for scope in (FakePage, PaymentFrame, InnerFrame) for e in scope.ELEMENTS.values()]
 
 
 class FakeContext:
@@ -126,6 +183,7 @@ def payload(step, test_type="ui"):
 
 class UiExpectedValueTests(unittest.IsolatedAsyncioTestCase):
     async def run_step(self, **step):
+        FakeLocator.events.clear()
         with (
             patch("engines.ui.async_playwright", FakePlaywright),
             patch("engines.ui.create_browser_context", fake_browser_context),
@@ -138,6 +196,52 @@ class UiExpectedValueTests(unittest.IsolatedAsyncioTestCase):
         status, log = await self.run_step(**step)
         self.assertEqual(status, expected_status, log)
         self.assertIn(expected_log, log)
+
+    async def assert_acts_on(self, event, element_id, **step):
+        status, log = await self.run_step(**step)
+        self.assertEqual(status, "SUCCESS", log)
+        self.assertEqual(FakeLocator.events, [(event, element_id)])
+
+    async def test_click_uses_the_selected_element(self):
+        await self.assert_acts_on("click", "save-all", action="click", selector="#save-all")
+        # "save" also matches the earlier #save button.
+        await self.assert_acts_on("click", "save-all", action="click", selector="#save-all", target="save button")
+
+    async def test_type_uses_the_selected_element(self):
+        for action in ("type", "fill"):
+            with self.subTest(action=action):
+                await self.assert_acts_on("fill", "nickname", action=action, selector="#nickname", value="x")
+                await self.assert_acts_on(
+                    "fill", "nickname", action=action, selector="#nickname", target="name field", value="x"
+                )
+
+    async def test_click_and_type_fall_back_to_the_target(self):
+        await self.assert_acts_on("click", "save", action="click", selector="#stale", target="save button")
+        await self.assert_acts_on("click", "save", action="click", target="save button")
+        await self.assert_acts_on("fill", "nickname", action="type", selector="#stale", target="nickname", value="x")
+
+    async def test_click_with_only_a_stale_selector_fails(self):
+        await self.assert_step("FAILED", "no matching element", action="click", selector="#stale")
+        self.assertEqual(FakeLocator.events, [])
+
+    async def test_frame_selector_reaches_the_iframe(self):
+        for key in (
+            "frame_selectors", "frameSelectors", "frame_selector", "frameSelector",
+            "iframe_selector", "iframeSelector", "frame",
+        ):
+            with self.subTest(key=key):
+                await self.assert_acts_on("click", "pay", action="click", selector="#pay", **{key: "#payment"})
+        await self.assert_step("FAILED", "no matching element", action="click", selector="#pay")
+
+    async def test_iframe_steps(self):
+        frame = {"frame_selector": "#payment"}
+        await self.assert_acts_on("fill", "card", action="type", target="card field", value="x", **frame)
+        await self.assert_acts_on("scroll", "pay", action="scroll", selector="#pay", **frame)
+        await self.assert_step("SUCCESS", "Verified 'Pay now'", action="verify_text", value="Pay now", **frame)
+        await self.assert_step("FAILED", "no matching element", action="verify_text", value="LIVE", **frame)
+        await self.assert_acts_on(
+            "fill", "pin", action="type", selector="#pin", value="x", frame_selectors=["#payment", "#inner"]
+        )
 
     async def test_verify_text_uses_value(self):
         for action in ("verify_text", "assert_text", "assert"):

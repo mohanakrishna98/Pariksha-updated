@@ -85,6 +85,14 @@ def _normalize_step(step: dict) -> dict:
         if value not in (None, ""):
             normalized[key] = value
 
+    # engines/ui.py accepts one selector or a list (nested iframes) under this key.
+    frame_selectors = _first_present(
+        step, "frame_selectors", "frameSelectors", "frame_selector", "frameSelector",
+        "iframe_selector", "iframeSelector", "frame"
+    )
+    if frame_selectors is not None:
+        normalized["frame_selectors"] = frame_selectors
+
     # API-only fields. They stay out of "expected_value" and "data", which
     # assertions read as the expected text.
     status_code = _first_present(

@@ -152,6 +152,23 @@ def _locator_for(scope, selector: str, description: str, role: str | None = None
     return fuzzy_loc.first
 
 
+async def _action_locator(scope, selector: str, description: str, fuzzy_loc):
+    """Pick the element to act on: the selector's own match when it appears,
+    otherwise the fuzzy match, so a stale selector can still be recovered."""
+    if not _has_selector(selector):
+        return fuzzy_loc.first
+    exact_loc = scope.locator(selector)
+    if not description:
+        # Empty text matches every element, so there is nothing to fall back to.
+        return exact_loc.first
+    try:
+        # A plain "selector or fuzzy" locator would take whichever is first in the DOM.
+        await exact_loc.first.wait_for(state="visible", timeout=2000)
+        return exact_loc.first
+    except PWTimeoutError:
+        return exact_loc.or_(fuzzy_loc).first
+
+
 def _assertion_locator(scope, selector: str, description: str, role: str | None = None):
     """Locate an assertion's target. An explicit selector is exact: falling back
     to another element would let the assertion pass or fail for the wrong reason."""
@@ -375,11 +392,7 @@ async def run_playwright_test(test_data: dict):
                                 ))
                             )
 
-                            if selector and selector.lower() != ":root":
-                                loc = scope.locator(selector).or_(fuzzy_loc).first
-                            else:
-                                loc = fuzzy_loc.first
-
+                            loc = await _action_locator(scope, selector, clean_name, fuzzy_loc)
                             await loc.wait_for(state="visible", timeout=10000)
                             tag_name = await loc.evaluate("el => el.tagName.toLowerCase()")
 
@@ -399,7 +412,7 @@ async def run_playwright_test(test_data: dict):
                                     value = await _wait_for_otp(api_client, str(run_id), test_data, page)
                                     results.append(f"Step {i+1}: Received OTP input")
                                 await loc.fill(str(value))
-                                results.append(f"Step {i+1}: Typed input into '{clean_name}'")
+                                results.append(f"Step {i+1}: Typed input into '{clean_name or selector}'")
 
                             await page.wait_for_timeout(500)
 
@@ -435,7 +448,7 @@ async def run_playwright_test(test_data: dict):
                         elif action in ("scroll", "scroll_to"):
                             amount = _coerce_int(_step_value(step, "amount", "value", default=600), 600)
                             if selector or t_desc:
-                                loc = _locator_for(page, selector, t_desc)
+                                loc = _locator_for(scope, selector, t_desc)
                                 await loc.scroll_into_view_if_needed()
                             else:
                                 await page.mouse.wheel(0, amount)
@@ -457,17 +470,13 @@ async def run_playwright_test(test_data: dict):
                                 ))
                             )
 
-                            if selector and selector.lower() != ":root":
-                                loc = scope.locator(selector).or_(fuzzy_loc).first
-                            else:
-                                loc = fuzzy_loc.first
-
                             if description and "tab" in description.lower():
                                 await _click_and_handle_new_tab(page, selector or None, clean_desc, expected_text=value or None, scope=scope)
                             else:
+                                loc = await _action_locator(scope, selector, clean_desc, fuzzy_loc)
                                 await loc.click()
                                 await page.wait_for_load_state("networkidle")
-                            results.append(f"Step {i+1}: Clicked '{clean_desc}'")
+                            results.append(f"Step {i+1}: Clicked '{clean_desc or selector}'")
 
                         elif action in ("toggle", "checkbox"):
                             checked = _coerce_bool(value)
