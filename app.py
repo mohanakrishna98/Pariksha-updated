@@ -12,6 +12,7 @@ from config import (
 from tenancy import db as tenancy_db
 from tenancy.access import authorize_execution
 from tenancy.errors import ApiError
+from tenancy import records as _tenancy_records  # noqa: F401  (registers its routes)
 from tenancy.routes import api as tenancy_api
 from utils.auth import require_token
 from utils.browser import create_browser_context, apply_playwright_stealth

@@ -19,8 +19,13 @@ from tenancy.models import (
 )
 
 INVITATION_LIFETIME = timedelta(days=7)
-PROJECT_STATUSES = ("active", "archived")
-RELEASE_STATUSES = ("draft", "active", "archived")
+PROJECT_STATUSES = ("active", "draft", "completed", "archived")
+RELEASE_STATUSES = ("draft", "active", "in_testing", "released", "archived")
+# The app's extra version fields, stored as sent.
+RELEASE_DETAILS = (
+    "releaseDeploymentDates", "uatDates", "regressionTestingDates",
+    "extractedUsers", "extractedFunctionalities", "extractedProcesses",
+)
 
 api = Blueprint("tenancy", __name__, url_prefix="/api/v1")
 
@@ -110,9 +115,14 @@ def _project(project: Project) -> dict:
 
 def _release(release: Release) -> dict:
     return {
+        **(release.details or {}),
         "id": release.id, "projectId": release.project_id, "name": release.name,
         "description": release.description, "status": release.status, "createdAt": release.created_at.isoformat(),
     }
+
+
+def _release_details(body: dict) -> dict:
+    return {key: body[key] for key in RELEASE_DETAILS if key in body}
 
 
 def _member(user: User, role: Role) -> dict:
@@ -526,7 +536,7 @@ async def create_release(session, user, project_id):
     release = Release(
         project_id=project_id, name=_text(body, "name"),
         description=_text(body, "description", required=False, limit=10_000),
-        status=_status(body, RELEASE_STATUSES, "draft"),
+        status=_status(body, RELEASE_STATUSES, "draft"), details=_release_details(body),
     )
     session.add(release)
     await session.flush()
@@ -542,6 +552,7 @@ async def read_release(session, user, release_id):
 async def update_release(session, user, release_id):
     release = await get_release(session, user, release_id, READ_WRITE)
     await _apply_details(release, RELEASE_STATUSES)
+    release.details = {**(release.details or {}), **_release_details(await _body())}
     return _release(release)
 
 

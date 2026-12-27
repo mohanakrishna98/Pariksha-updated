@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, ForeignKeyConstraint, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, ForeignKeyConstraint, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -86,11 +86,14 @@ class Project(Base):
 
 class Release(Base):
     __tablename__ = "releases"
+    # Unique index rather than a constraint, so create_tables can add it to an existing table.
+    __table_args__ = (Index("ux_releases_project_id_id", "project_id", "id", unique=True),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(200))
     description: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String(20), default="draft")
+    details: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -127,3 +130,20 @@ class RunClaim(Base):
     __tablename__ = "run_claims"
     run_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     project_id: Mapped[str] = mapped_column(String(36))
+
+
+class Record(Base):
+    """A test case, test run, issue or document. `data` keeps the app's own field names."""
+    __tablename__ = "records"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id", "release_id"], ["releases.project_id", "releases.id"], ondelete="CASCADE"),
+        Index("ix_records_lookup", "project_id", "kind", "release_id"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    kind: Mapped[str] = mapped_column(String(30))
+    project_id: Mapped[str] = mapped_column(String(36))
+    release_id: Mapped[str] = mapped_column(String(36))
+    data: Mapped[dict] = mapped_column(JSON)
+    created_by: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

@@ -13,18 +13,21 @@ from tenancy.models import Organization, OrgMember, Project, Release, Role, RunC
 
 NONE, VIEW, READ_WRITE = "none", "view", "read_write"
 LEVELS = (NONE, VIEW, READ_WRITE)
-RESOURCES = ("projects", "releases", "test_runs", "members")
+RESOURCES = ("projects", "releases", "test_cases", "test_runs", "issues", "knowledge_base", "members")
 
 
-def _permissions(projects, releases, test_runs):
-    return {"projects": projects, "releases": releases, "test_runs": test_runs, "members": VIEW}
+def _permissions(projects, releases, test_runs, knowledge_base=READ_WRITE):
+    return {
+        "projects": projects, "releases": releases, "test_cases": READ_WRITE, "test_runs": test_runs,
+        "issues": READ_WRITE, "knowledge_base": knowledge_base, "members": VIEW,
+    }
 
 
 DEFAULT_ROLES = {
     "Project Manager": _permissions(READ_WRITE, READ_WRITE, VIEW),
     "QA Manager": _permissions(READ_WRITE, READ_WRITE, READ_WRITE),
     "QA Lead": _permissions(VIEW, READ_WRITE, READ_WRITE),
-    "QA Analyst": _permissions(VIEW, VIEW, READ_WRITE),
+    "QA Analyst": _permissions(VIEW, VIEW, READ_WRITE, VIEW),
 }
 ADMIN_PERMISSIONS = {resource: READ_WRITE for resource in RESOURCES}
 
