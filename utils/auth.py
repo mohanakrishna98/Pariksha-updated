@@ -1,9 +1,6 @@
 from functools import wraps
 
-# try:
-#     from quart import request, jsonify
-# except ImportError:
-from flask import request, jsonify
+from quart import request, jsonify
 from config import EXECUTOR_SECRET
 
 def require_token(f):

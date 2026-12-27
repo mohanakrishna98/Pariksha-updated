@@ -22,6 +22,12 @@ AI_MODELS = {
 EXECUTOR_SECRET = os.environ.get("EXECUTOR_SECRET")
 EXTERNAL_API_KEY = os.environ.get("EXTERNAL_API_KEY") or EXECUTOR_SECRET
 
+# Multi-tenancy is on when both of these are set (see README).
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+IDENTITY_JWT_SECRET = os.environ.get("IDENTITY_JWT_SECRET", "")
+# With multi-tenancy on, upload steps may only read <TEST_UPLOAD_DIR>/<organization id>/.
+TEST_UPLOAD_DIR = os.environ.get("TEST_UPLOAD_DIR", "uploads")
+
 BUILD_AI_API_URL = os.environ.get("BUILD_AI_API_URL", "").rstrip("/")
 BUILD_AI_API_TOKEN = os.environ.get("BUILD_AI_API_TOKEN", "")
 BUILD_AI_TEST_RUN_URL = os.environ.get("BUILD_AI_TEST_RUN_URL", "")

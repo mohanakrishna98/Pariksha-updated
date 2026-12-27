@@ -6,9 +6,14 @@ from quart import Quart, request, jsonify  # type: ignore
 from playwright.async_api import async_playwright
 
 # --- Modules ---
-from config import EXTERNAL_API_KEY, check_env_keys, logger
+from config import DATABASE_URL, EXTERNAL_API_KEY, IDENTITY_JWT_SECRET, TEST_UPLOAD_DIR, check_env_keys, logger
+from tenancy import db as tenancy_db
+from tenancy.access import authorize_execution
+from tenancy.errors import ApiError
+from tenancy.routes import api as tenancy_api
 from utils.auth import require_token
 from utils.browser import create_browser_context, apply_playwright_stealth
+from utils.guards import require_web_url
 from engines.api import run_api_test
 from engines.load import run_load_test
 from engines.ui import run_playwright_test
@@ -22,12 +27,22 @@ app = Quart(__name__)
 @app.after_request
 async def add_cors_headers(response):
     response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET,POST,OPTIONS"
+    response.headers["Access-Control-Allow-Methods"] = "GET,POST,PATCH,DELETE,OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Authorization,Content-Type,X-API-KEY"
     return response
 
 # Validate environment variables on startup
 check_env_keys()
+
+tenancy_db.configure(DATABASE_URL, IDENTITY_JWT_SECRET)
+app.register_blueprint(tenancy_api)
+app.before_serving(tenancy_db.create_tables)
+app.after_serving(tenancy_db.dispose)
+
+
+@app.errorhandler(ApiError)
+async def handle_api_error(error: ApiError):
+    return jsonify({"error": error.message}), error.status
 
 
 # ---------------------------------------------------------------------------
@@ -231,9 +246,12 @@ async def _execute_test_payload(data: dict, started_at: float, extra: dict | Non
 @require_token
 async def run_test():
     started_at = time.perf_counter()
+    org_id = await authorize_execution(await request.get_json(force=True, silent=True))
     try:
         raw_data = await request.get_json(force=True)
         data     = normalize_payload(raw_data)
+        if org_id:
+            data["uploadRoot"] = os.path.join(TEST_UPLOAD_DIR, org_id)
 
         logger.info("Normalized payload: test_type=%s, step_count=%d", data["test_type"], len(data["steps"]))
 
@@ -266,6 +284,10 @@ async def external_run():
 
     try:
         data = normalize_payload(raw_data)
+        if tenancy_db.enabled():
+            # This key belongs to no organization, so it gets no run's OTP and no uploaded files.
+            data["runId"] = None
+            data["uploadRoot"] = os.path.join(TEST_UPLOAD_DIR, "external")
         return await _execute_test_payload(data, started_at, {"versionId": version_id})
     except Exception as e:
         logger.exception("Unhandled error in /api/external/run for version %s", version_id)
@@ -276,11 +298,13 @@ async def external_run():
 @require_token
 async def scan():
     data = {}
+    await authorize_execution(await request.get_json(force=True, silent=True))
     try:
         data = await request.get_json(force=True)
         url  = data.get("url")
         if not url:
             return jsonify({"status": "ERROR", "message": "'url' field is required"}), 400
+        require_web_url(url)
         include_screenshot = bool(data.get("include_screenshot", False))
 
         async with async_playwright() as p:
