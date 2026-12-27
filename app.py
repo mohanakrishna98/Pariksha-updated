@@ -71,7 +71,7 @@ def _normalize_step(step: dict) -> dict:
         ),
         "description": _first_present(step, "description", "notes", default=""),
         "url": _first_present(step, "url", default=""),
-        "method": _first_present(step, "method", default="GET"),
+        "method": _first_present(step, "method", "verb", default="GET"),
         "expected_value": _first_present(step, "expected_value", "expectedValue", default=""),
     }
 
@@ -84,6 +84,20 @@ def _normalize_step(step: dict) -> dict:
         value = _first_present(step, key)
         if value not in (None, ""):
             normalized[key] = value
+
+    # API-only fields. They stay out of "expected_value" and "data", which
+    # assertions read as the expected text.
+    status_code = _first_present(
+        step, "expected_status_code", "expectedStatusCode", "expected_code", "expectedCode"
+    )
+    if status_code is not None:
+        normalized["expected_status_code"] = status_code
+
+    # "data" is also an alias for a step's text value, so only structured data is a body.
+    data = step.get("data")
+    body = data if data and isinstance(data, (dict, list)) else _first_present(step, "payload", "body")
+    if body is not None:
+        normalized["payload"] = body
     return normalized
 
 

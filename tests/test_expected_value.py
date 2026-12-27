@@ -3,6 +3,7 @@
 Every test goes through normalize_payload, because the default HTTP 200
 expectation leaked into UI steps in the gap between it and the engines.
 """
+import json
 import unittest
 from unittest.mock import patch
 
@@ -105,9 +106,17 @@ async def fake_stealth(page):
     return None
 
 
-def mock_http(status_code, body=""):
+STATUS_CODE_KEYS = ("expected_status_code", "expectedStatusCode", "expected_code", "expectedCode")
+
+
+def mock_http(status_code, body="", requests=None):
+    def respond(request):
+        if requests is not None:
+            requests.append(request)
+        return httpx.Response(status_code, text=body)
+
     real_client = httpx.AsyncClient
-    transport = httpx.MockTransport(lambda request: httpx.Response(status_code, text=body))
+    transport = httpx.MockTransport(respond)
     return patch("httpx.AsyncClient", lambda **kwargs: real_client(transport=transport, **kwargs))
 
 
@@ -225,6 +234,37 @@ class UiExpectedValueTests(unittest.IsolatedAsyncioTestCase):
         with mock_http(200, body="all healthy"):
             await self.assert_step("SUCCESS", "passed for text 'healthy'", expectedValue="healthy", **step)
 
+    async def test_api_assert_honours_status_code_fields(self):
+        for key in STATUS_CODE_KEYS:
+            step = {"action": "api_assert", "url": "https://api.example.com/missing", key: 404}
+            with self.subTest(key=key):
+                with mock_http(404):
+                    await self.assert_step("SUCCESS", "passed for HTTP 404", **step)
+                with mock_http(200):
+                    await self.assert_step("FAILED", "expected 404, got 200", **step)
+
+    async def test_api_steps_send_the_body_without_asserting_on_it(self):
+        for action in ("api_request", "api_assert"):
+            for key in ("data", "payload", "body"):
+                requests = []
+                step = {"action": action, "url": "https://api.example.com/users", "method": "POST", key: {"name": "bob"}}
+                with self.subTest(action=action, key=key), mock_http(200, requests=requests):
+                    await self.assert_step("SUCCESS", "HTTP 200", **step)
+                    self.assertEqual(json.loads(requests[0].content), {"name": "bob"})
+
+    async def test_text_data_is_not_sent_as_a_body(self):
+        requests = []
+        with mock_http(200, requests=requests):
+            await self.assert_step("SUCCESS", "HTTP 200", action="api_assert", url="https://api.example.com/", data="ok")
+        self.assertEqual(requests[0].content, b"")
+
+    async def test_status_code_fields_do_not_affect_ui_assertions(self):
+        for key in STATUS_CODE_KEYS:
+            with self.subTest(key=key):
+                await self.assert_step(
+                    "SUCCESS", "Verified 'LIVE'", action="verify_text", value="LIVE", **{key: 404}
+                )
+
 
 class ApiExpectedValueTests(unittest.IsolatedAsyncioTestCase):
     async def test_api_step_defaults_to_200(self):
@@ -238,6 +278,25 @@ class ApiExpectedValueTests(unittest.IsolatedAsyncioTestCase):
         data = payload({"url": "https://api.example.com/missing", "expectedValue": 404}, test_type="api")
         with mock_http(404):
             self.assertEqual((await run_api_test(data))[0], "SUCCESS")
+
+    async def test_api_step_honours_status_code_fields(self):
+        for key in STATUS_CODE_KEYS:
+            data = payload({"url": "https://api.example.com/missing", key: 404}, test_type="api")
+            with self.subTest(key=key):
+                with mock_http(404):
+                    self.assertEqual((await run_api_test(data))[0], "SUCCESS")
+                with mock_http(200):
+                    self.assertEqual((await run_api_test(data))[0], "FAILED")
+
+    async def test_api_step_sends_method_and_body(self):
+        for method_key in ("method", "verb"):
+            for key in ("data", "payload", "body"):
+                requests = []
+                step = {"url": "https://api.example.com/users", method_key: "POST", key: {"name": "bob"}}
+                with self.subTest(method_key=method_key, key=key), mock_http(200, requests=requests):
+                    await run_api_test(payload(step, test_type="api"))
+                    self.assertEqual(requests[0].method, "POST")
+                    self.assertEqual(json.loads(requests[0].content), {"name": "bob"})
 
 
 if __name__ == "__main__":
