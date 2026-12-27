@@ -169,13 +169,13 @@ Only the BuildAI user ID is trusted. BuildAI's own `role`, `organizationName` an
 
 Each organization gets its own copy of these roles. An Admin can edit all but Admin, and add more.
 
-| Role | `projects` | `releases` | `test_runs` | `members` |
-| --- | --- | --- | --- | --- |
-| Admin | read_write | read_write | read_write | read_write |
-| Project Manager | read_write | read_write | view | view |
-| QA Manager | read_write | read_write | read_write | view |
-| QA Lead | view | read_write | read_write | view |
-| QA Analyst | view | view | read_write | view |
+| Role | `projects` | `releases` | `test_cases` | `test_runs` | `issues` | `knowledge_base` | `members` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Admin | read_write | read_write | read_write | read_write | read_write | read_write | read_write |
+| Project Manager | read_write | read_write | read_write | view | read_write | read_write | view |
+| QA Manager | read_write | read_write | read_write | read_write | read_write | read_write | view |
+| QA Lead | view | read_write | read_write | read_write | read_write | read_write | view |
+| QA Analyst | view | view | read_write | read_write | read_write | view | view |
 
 Access levels are `none`, `view` and `read_write`. Running a test or scan needs `test_runs: read_write`.
 
@@ -201,8 +201,15 @@ Access levels are `none`, `view` and `read_write`. Running a test or scan needs 
 | `/projects/{project}` | GET, PATCH, DELETE | `name`, `description`, `status` |
 | `/projects/{project}/releases` | GET, POST | `name`, `description`, `status` |
 | `/releases/{release}` | GET, PATCH, DELETE | `name`, `description`, `status` |
+| `/projects/{project}/{kind}` | GET, POST | `versionId` and any other fields |
+| `/{kind}/{id}` | GET, PATCH, DELETE | any fields; PATCH changes only those sent |
 
-A project is `active` (default) or `archived`; a release is `draft` (default), `active` or `archived`.
+A project is `active` (default), `draft`, `completed` or `archived`; a release is `draft` (default), `active`,
+`in_testing`, `released` or `archived`. A release also accepts the app's date and extracted-data fields.
+
+`{kind}` is `test-cases`, `test-runs`, `issues` or `knowledge-base`. `versionId` is a release ID. Lists can be
+filtered by any text field, for example `?versionId=...&connectedTestCaseId=...`. The server sets `id`,
+`projectId`, `versionId`, `createdBy`, `createdAt` and `updatedAt`. Do not store passwords in these records.
 
 Creating an invitation returns a one-time `code`, shown only once. Send it to the person; whoever holds it can
 join, so treat it like a password. It lasts 7 days, and revoking or repeating the invitation cancels it.

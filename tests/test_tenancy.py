@@ -7,9 +7,12 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
+from sqlalchemy import text
+
 import app as executor
 from tenancy import db, identity
 from tenancy.models import Base
+from tenancy.records import KINDS
 from utils.guards import require_web_url, resolve_upload
 
 APP = "app123"
@@ -74,7 +77,11 @@ class TenancyTests(unittest.IsolatedAsyncioTestCase):
         ws = await self.call(admin, "POST", f"/organizations/{org_id}/workspaces", {"name": "WS"}, 201)
         project = await self.call(admin, "POST", f"/workspaces/{ws['id']}/projects", {"name": "P"}, 201)
         release = await self.call(admin, "POST", f"/projects/{project['id']}/releases", {"name": "R1"}, 201)
-        return {"ws": ws["id"], "project": project["id"], "release": release["id"]}
+        records = {}
+        for kind in KINDS:
+            body = {"versionId": release["id"], "name": kind}
+            records[kind] = (await self.call(admin, "POST", f"/projects/{project['id']}/{kind}", body, 201))["id"]
+        return {"ws": ws["id"], "project": project["id"], "release": release["id"], "records": records}
 
     async def join(self, admin, org, user, role="QA Analyst", workspaces=None):
         workspaces = [org["ws"]] if workspaces is None else workspaces
@@ -95,6 +102,12 @@ class TenancyTests(unittest.IsolatedAsyncioTestCase):
             ("DELETE", f"/releases/{w['release']}"),
         ):
             await self.call(user, method, path, {"name": "x", "userId": user}, 404)
+        for kind, record in w["records"].items():
+            for method, path in (
+                ("GET", f"/projects/{w['project']}/{kind}"), ("POST", f"/projects/{w['project']}/{kind}"),
+                ("GET", f"/{kind}/{record}"), ("PATCH", f"/{kind}/{record}"), ("DELETE", f"/{kind}/{record}"),
+            ):
+                await self.call(user, method, path, {"versionId": w["release"]}, 404)
         for path in ("/run-test", "/scan"):
             await self.call(user, "POST", path, {"projectId": w["project"], "url": "https://example.com"}, 404)
 
@@ -246,6 +259,51 @@ class TenancyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.call("alice", "GET", path))["status"], "archived")
             for bad in ("deleted", None, ["active"]):
                 await self.call("alice", "PATCH", path, {"status": bad}, 400)
+
+    async def test_records(self):
+        a, b = await self.organization("alice"), await self.organization("bob")
+        path = f"/projects/{a['project']}/issues"
+        issue = await self.call("alice", "POST", path, {
+            "versionId": a["release"], "issueTitle": "Broken", "connectedTestCaseId": "t1",
+            "id": "x", "projectId": b["project"], "createdBy": "bob", "history": [{"n": 1}]}, 201)
+        self.assertEqual((issue["projectId"], issue["createdBy"], issue["history"]), (a["project"], "alice", [{"n": 1}]))
+        found = await self.call("alice", "GET", f"{path}?versionId={a['release']}&connectedTestCaseId=t1")
+        self.assertEqual([i["id"] for i in found], [issue["id"]])
+        self.assertEqual(await self.call("alice", "GET", f"{path}?versionId={b['release']}"), [])
+
+        changed = await self.call("alice", "PATCH", f"/issues/{issue['id']}", {"status": "closed", "versionId": b["release"]})
+        self.assertEqual((changed["status"], changed["issueTitle"], changed["versionId"]), ("closed", "Broken", a["release"]))
+        await self.call("alice", "GET", f"/test-cases/{issue['id']}", expect=404)  # wrong kind
+        for version in (b["release"], None, "missing"):
+            await self.call("alice", "POST", path, {"versionId": version}, 400)
+
+        await self.call("alice", "DELETE", f"/releases/{a['release']}", expect=204)
+        await self.call("alice", "GET", f"/issues/{issue['id']}", expect=404)
+
+    async def test_record_permissions(self):
+        org = await self.organization("alice")
+        await self.join("alice", org, "ann", "QA Analyst")
+        await self.join("alice", org, "pam", "Project Manager")
+        records = org["records"]
+        await self.call("ann", "GET", f"/knowledge-base/{records['knowledge-base']}")
+        await self.call("ann", "DELETE", f"/knowledge-base/{records['knowledge-base']}", expect=403)
+        await self.call("ann", "PATCH", f"/test-cases/{records['test-cases']}", {"status": "pass"})
+        await self.call("pam", "PATCH", f"/test-runs/{records['test-runs']}", {"status": "x"}, 403)
+
+    async def test_release_details_and_upgrade_from_first_version(self):
+        async with db._engine.begin() as connection:
+            for statement in ("DROP TABLE records", "DROP INDEX ux_releases_project_id_id",
+                              "ALTER TABLE releases DROP COLUMN details"):
+                await connection.execute(text(statement))
+        await db.create_tables()
+        await db.create_tables()
+        org = await self.organization("alice")
+        path = f"/releases/{org['release']}"
+        await self.call("alice", "PATCH", path, {"uatDates": ["2027-01-01"], "status": "in_testing", "junk": 1})
+        release = await self.call("alice", "PATCH", path, {"extractedUsers": ["Admin"]})
+        self.assertEqual((release["uatDates"], release["extractedUsers"], release["status"]),
+                         (["2027-01-01"], ["Admin"], "in_testing"))
+        self.assertNotIn("junk", release)
 
     async def test_execution_is_tied_to_the_project(self):
         a, b = await self.organization("alice"), await self.organization("bob")

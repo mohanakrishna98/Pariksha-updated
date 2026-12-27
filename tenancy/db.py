@@ -1,11 +1,11 @@
 import re
 
-from sqlalchemy import event, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from tenancy.errors import ApiError
-from tenancy.models import Base
+from tenancy.models import Base, Release
 
 _engine: AsyncEngine | None = None
 _sessions: async_sessionmaker[AsyncSession] | None = None
@@ -63,6 +63,17 @@ def session() -> AsyncSession:
     return _sessions()
 
 
+def _upgrade(connection) -> None:
+    """Bring a database made by the first release up to date; create_all only adds new tables."""
+    inspector = inspect(connection)
+    if not inspector.has_table("releases"):
+        return
+    if "details" not in {column["name"] for column in inspector.get_columns("releases")}:
+        connection.execute(text("ALTER TABLE releases ADD COLUMN details JSON"))
+    for index in Release.__table__.indexes:
+        index.create(connection, checkfirst=True)
+
+
 async def create_tables() -> None:
     if _engine is None:
         return
@@ -70,6 +81,7 @@ async def create_tables() -> None:
         if _engine.dialect.name == "postgresql":
             # Several workers may start at once; let one create the tables.
             await connection.execute(text("SELECT pg_advisory_xact_lock(727274)"))
+        await connection.run_sync(_upgrade)
         await connection.run_sync(Base.metadata.create_all)
 
 
