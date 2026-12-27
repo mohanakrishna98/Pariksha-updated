@@ -208,6 +208,16 @@ class TenancyTests(unittest.IsolatedAsyncioTestCase):
         await self.call("alice", "DELETE", f"/workspaces/{org['ws']}", expect=204)
         await self.assert_workspace_hidden("alice", org)
 
+    async def test_projects_and_releases_have_a_status(self):
+        org = await self.organization("alice")
+        for path, default in ((f"/projects/{org['project']}", "active"), (f"/releases/{org['release']}", "draft")):
+            self.assertEqual((await self.call("alice", "GET", path))["status"], default)
+            await self.call("alice", "PATCH", path, {"status": "archived"})
+            await self.call("alice", "PATCH", path, {"name": "renamed"})
+            self.assertEqual((await self.call("alice", "GET", path))["status"], "archived")
+            for bad in ("deleted", None, ["active"]):
+                await self.call("alice", "PATCH", path, {"status": bad}, 400)
+
     async def test_execution_is_tied_to_the_project(self):
         a, b = await self.organization("alice"), await self.organization("bob")
         run_id = "3F2504E0-4F89-11D3-9A0C-0305E82C3301"

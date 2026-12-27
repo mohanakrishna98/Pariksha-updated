@@ -17,6 +17,8 @@ from tenancy.models import (
 )
 
 INVITATION_LIFETIME = timedelta(days=7)
+PROJECT_STATUSES = ("active", "archived")
+RELEASE_STATUSES = ("draft", "active", "archived")
 
 api = Blueprint("tenancy", __name__, url_prefix="/api/v1")
 
@@ -56,6 +58,13 @@ def _text(body: dict, key: str, *, required=True, limit=200) -> str:
     return value.strip()
 
 
+def _status(body: dict, allowed: tuple[str, ...], default: str) -> str:
+    status = body.get("status", default)
+    if status not in allowed:
+        raise ApiError(400, f"'status' must be one of {', '.join(allowed)}")
+    return status
+
+
 def _parse_permissions(value) -> dict:
     if not isinstance(value, dict):
         raise ApiError(400, "'permissions' must be an object")
@@ -92,14 +101,14 @@ def _workspace(workspace: Workspace, role: Role) -> dict:
 def _project(project: Project) -> dict:
     return {
         "id": project.id, "workspaceId": project.workspace_id, "name": project.name,
-        "description": project.description, "createdAt": project.created_at.isoformat(),
+        "description": project.description, "status": project.status, "createdAt": project.created_at.isoformat(),
     }
 
 
 def _release(release: Release) -> dict:
     return {
         "id": release.id, "projectId": release.project_id, "name": release.name,
-        "description": release.description, "createdAt": release.created_at.isoformat(),
+        "description": release.description, "status": release.status, "createdAt": release.created_at.isoformat(),
     }
 
 
@@ -107,12 +116,13 @@ def _member(user: User, role: Role) -> dict:
     return {"userId": user.id, "email": user.email, "name": user.name, "role": {"id": role.id, "name": role.name}}
 
 
-async def _apply_details(item) -> None:
+async def _apply_details(item, statuses) -> None:
     body = await _body()
     if "name" in body:
         item.name = _text(body, "name")
     if "description" in body:
         item.description = _text(body, "description", required=False, limit=10_000)
+    item.status = _status(body, statuses, item.status)
 
 
 # --- The signed-in user ----------------------------------------------------
@@ -487,6 +497,7 @@ async def create_project(session, user, workspace_id):
     project = Project(
         workspace_id=workspace_id, name=_text(body, "name"),
         description=_text(body, "description", required=False, limit=10_000),
+        status=_status(body, PROJECT_STATUSES, "active"),
     )
     session.add(project)
     await session.flush()
@@ -503,7 +514,7 @@ async def read_project(session, user, project_id):
 @endpoint("/projects/<project_id>", "PATCH")
 async def update_project(session, user, project_id):
     project, _, _ = await get_project(session, user, project_id, level=READ_WRITE)
-    await _apply_details(project)
+    await _apply_details(project, PROJECT_STATUSES)
     return _project(project)
 
 
@@ -531,6 +542,7 @@ async def create_release(session, user, project_id):
     release = Release(
         project_id=project_id, name=_text(body, "name"),
         description=_text(body, "description", required=False, limit=10_000),
+        status=_status(body, RELEASE_STATUSES, "draft"),
     )
     session.add(release)
     await session.flush()
@@ -545,7 +557,7 @@ async def read_release(session, user, release_id):
 @endpoint("/releases/<release_id>", "PATCH")
 async def update_release(session, user, release_id):
     release = await get_release(session, user, release_id, READ_WRITE)
-    await _apply_details(release)
+    await _apply_details(release, RELEASE_STATUSES)
     return _release(release)
 
 

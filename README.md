@@ -208,10 +208,12 @@ Access levels are `none`, `view` and `read_write`. Running a test or scan needs 
 | `/workspaces/{ws}` | GET, PATCH, DELETE | `name` |
 | `/workspaces/{ws}/members` | GET, POST | `userId` |
 | `/workspaces/{ws}/members/{user}` | DELETE | |
-| `/workspaces/{ws}/projects` | GET, POST | `name`, `description` |
-| `/projects/{project}` | GET, PATCH, DELETE | `name`, `description` |
-| `/projects/{project}/releases` | GET, POST | `name`, `description` |
-| `/releases/{release}` | GET, PATCH, DELETE | `name`, `description` |
+| `/workspaces/{ws}/projects` | GET, POST | `name`, `description`, `status` |
+| `/projects/{project}` | GET, PATCH, DELETE | `name`, `description`, `status` |
+| `/projects/{project}/releases` | GET, POST | `name`, `description`, `status` |
+| `/releases/{release}` | GET, PATCH, DELETE | `name`, `description`, `status` |
+
+A project is `active` (default) or `archived`; a release is `draft` (default), `active` or `archived`.
 
 Invitations last 7 days. No email is sent: show `/me/invitations` after sign-in, or send your own email.
 
